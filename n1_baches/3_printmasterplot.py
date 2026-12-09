@@ -35,6 +35,12 @@ manual_lines: dict[str, list[list[float | str]]] = {"Example Element": [[0., "ce
 #   Percent the line flux must be lower than the continuum
 percentage_line_flux_must_be_below_continuum: float = 3.
 
+#   Only ions whose lines are found in the spectrum are marked. This is the
+#   required significance (in sigma) of the detection. Hydrogen is always
+#   marked. With 0, all requested ions are considered, but each marked line
+#   must still be visible in the spectrum.
+ion_detection_threshold: float = 5.
+
 ############################################################################
 #                Additional options: only edit if necessary                #
 ############################################################################
@@ -159,6 +165,7 @@ debug_plot: bool = False
 
 import os
 import copy
+import itertools
 
 import tempfile
 
@@ -179,8 +186,14 @@ from astropy.coordinates import SkyCoord, EarthLocation
 from astropy.time import Time
 import astropy.units as u
 
-from scipy.interpolate import interp1d, InterpolatedUnivariateSpline
-from scipy.ndimage import median_filter, maximum_filter
+from scipy.interpolate import InterpolatedUnivariateSpline
+from scipy.ndimage import (
+    median_filter,
+    maximum_filter,
+    minimum_filter1d,
+    percentile_filter,
+    uniform_filter1d,
+)
 from scipy.constants import c
 
 from matplotlib.backends.backend_pdf import PdfPages
@@ -1718,24 +1731,667 @@ def replace_arabic_with_roman_numbers(string):
         return string
 
 
+#   Wavelength ranges [Å] of strong telluric absorption bands (O2 and H2O).
+#   Lines in these ranges are neither used to decide whether an ion is
+#   present nor marked in the plot (except for hydrogen).
+TELLURIC_BANDS = [(6270., 6330.), (6860., 6960.), (7160., 7340.), (7590., 7700.)]
+
+#   Inverse excitation temperatures theta = 5040 K / T (about 25000 K to
+#   3900 K) that are tried to rank the lines within one ion
+THETA_GRID = [0.2, 0.4, 0.6, 0.8, 1.0, 1.3]
+
+#   Offsets [Å] of the comparison positions around each line. The depth at
+#   these positions shows how deep the spectrum is "by chance" (noise,
+#   unrelated lines) close to the line.
+COMPARISON_OFFSETS = np.concatenate(
+    [-np.arange(2.5, 15.1, 1.25), np.arange(2.5, 15.1, 1.25)]
+)
+
+#   Hydrogen lines in the wavelength range [Å]. Their broad wings bias the
+#   comparison, so lines within ``BALMER_EXCLUSION`` Å are not used to
+#   decide whether another ion is present.
+BALMER_LINES = [4340.46, 4861.32, 6562.80]
+BALMER_EXCLUSION = 10.
+
+#   Half width [Å] of the window in which the line minimum is searched
+#   (about half a resolution element of BACHES)
+LINE_WINDOW_HALF_WIDTH = 0.2
+
+#   Widths [Å] of the smoothing applied before the lines are measured. The
+#   narrow one suits sharp lines, the broad one broad lines (pressure
+#   broadening in cool stars, fast rotation) in noisy spectra. For each ion,
+#   the more significant one is used.
+SMOOTHING_WIDTHS = [0.3, 1.1]
+
+#   Number of the strongest lines per ion used to test whether the ion is
+#   present in the spectrum
+N_LINES_ION_TEST = 30
+
+#   Minimum distance [Å] between the lines used for this test, so that
+#   each spectral feature counts only once (molecular bands have many
+#   lines within a fraction of an Ångström)
+MIN_SEPARATION_ION_TEST = 1.5
+
+#   Significance (in units of the local scatter) an individual line must
+#   reach to count as found in the spectrum
+LINE_DETECTION_SIGMA = 2.
+
+#   Fraction of the observed line depth that a line must be expected to
+#   explain to be marked. Prevents that a weak line of a present ion is
+#   assigned to a deep feature caused by something else.
+MIN_EXPLAINED_FRACTION = 0.3
+
+#   A line explains a feature on its own if it is expected to cause at
+#   least ``CLAIM_FRACTION`` of the observed depth. Features within
+#   ``CLAIM_DISTANCE`` Å of such a line of an ion that is confirmed by
+#   other lines do not count as evidence for further ions.
+CLAIM_FRACTION = 0.5
+CLAIM_DISTANCE = 1.
+
+#   Maximum number of marked lines per ion
+MAX_LINES_PER_ION = 50
+
+#   Change of the expected line depth per dex of line strength. Strong
+#   lines are saturated (flat part of the curve of growth), so the depth
+#   grows much slower than the line strength.
+CURVE_OF_GROWTH_SLOPE = 0.5
+
+#   Lines closer than ``BLEND_DISTANCE`` Å belong to the same feature and
+#   get one label. The expected depths are rough estimates. If another ion
+#   is expected to contribute at least ``BLEND_FRACTION`` of the depth of
+#   the strongest line, no clear decision is possible and both ions are
+#   given in the label (e.g. ``FeI/MgI``), at most ``MAX_IONS_PER_LABEL``.
+BLEND_DISTANCE = 1.
+BLEND_FRACTION = 0.33
+MAX_IONS_PER_LABEL = 3
+
+#   At most ``MAX_LINES_SAME_WINDOW`` labels within +/- ``LABEL_WINDOW`` Å
+MAX_LINES_SAME_WINDOW = 2
+LABEL_WINDOW = 4.
+
+#   Ions that were not requested are suggested if they are found with at
+#   least ``ion_detection_threshold``, but never below
+#   ``MIN_SIGNIFICANCE_SUGGESTION``: about 55 species are tested without
+#   any prior knowledge, and tests with shifted line lists gave about
+#   10-17 false suggestions per spectrum at 2 sigma, 2-6 at 3 sigma, up to
+#   2 at 4 sigma and practically none at 5 sigma. Only species commonly
+#   seen in optical stellar spectra are tested; with hundreds of exotic
+#   species, some would match strong lines of other ions by chance.
+MIN_SIGNIFICANCE_SUGGESTION = 5.
+SUGGESTION_CANDIDATES = [
+    "HeI", "HeII", "CI", "CII", "NI", "NII", "OI", "OII", "NaI", "MgI",
+    "MgII", "AlI", "AlII", "SiI", "SiII", "SiIII", "SI", "SII", "CaI",
+    "CaII", "ScI", "ScII", "TiI", "TiII", "VI", "VII", "CrI", "CrII", "MnI",
+    "MnII", "FeI", "FeII", "FeIII", "CoI", "NiI", "NiII", "CuI", "ZnI",
+    "SrI", "SrII", "YI", "YII", "ZrI", "ZrII", "BaII", "LaII", "CeII",
+    "NdII", "EuII", "TiO", "VO", "ZrO", "CNI", "CHI", "C2I", "MgH", "CaH",
+]
+
+
+def line_depth_spectrum(wave_length, flux, smoothing_width,
+                        continuum_window=25.):
+    """
+        Depth of the spectrum below the local continuum, after smoothing
+        and searching for the minimum within ``LINE_WINDOW_HALF_WIDTH``
+        around each wavelength. Works with normalized and not normalized
+        spectra.
+
+        Parameters
+        ----------
+        wave_length         : `numpy.ndarray`
+            Wavelength data (sorted)
+
+        flux                : `numpy.ndarray`
+            Flux data
+
+        smoothing_width     : `float`
+            Width [Å] of the boxcar smoothing
+
+        continuum_window    : `float`, optional
+            Width [Å] of the window used to estimate the local continuum
+            Default is ``25``.
+
+        Returns
+        -------
+        depth               : `numpy.ndarray`
+            Depth (0 = continuum, 1 = zero flux) for each wavelength
+    """
+    step = np.median(np.diff(wave_length))
+
+    #   Local continuum: upper envelope of the spectrum
+    n_continuum = max(int(continuum_window / step), 3)
+    continuum = percentile_filter(flux, 90, size=n_continuum, mode='nearest')
+    continuum = uniform_filter1d(continuum, n_continuum, mode='nearest')
+    continuum[continuum <= 0.] = np.nan
+
+    #   Minimum close to each wavelength (smoothed against noise)
+    n_line = 2 * int(round(LINE_WINDOW_HALF_WIDTH / step)) + 1
+    n_smooth = max(int(round(smoothing_width / step)), 1)
+    smoothed = uniform_filter1d(flux, n_smooth, mode='nearest')
+    return 1. - minimum_filter1d(smoothed, n_line, mode='nearest') / continuum
+
+
+def line_excess(line_wave_lengths, wave_length, depth):
+    """
+        Compare the depth at the line positions with the depth at
+        comparison positions in the vicinity of each line.
+
+        Parameters
+        ----------
+        line_wave_lengths   : `numpy.ndarray`
+            Wavelengths of the lines
+
+        wave_length         : `numpy.ndarray`
+            Wavelength data of the spectrum
+
+        depth               : `numpy.ndarray`
+            Depth spectrum, see `line_depth_spectrum`
+
+        Returns
+        -------
+        line_depth          : `numpy.ndarray`
+            Depth at the line positions
+
+        excess              : `numpy.ndarray`
+            Line depth minus mean depth at the comparison positions
+            (NaN if not enough comparison positions are in the spectrum)
+
+        scatter             : `numpy.ndarray`
+            Standard deviation of the depth at the comparison positions
+    """
+    def depth_at(positions):
+        return np.interp(
+            positions, wave_length, depth, left=np.nan, right=np.nan,
+        )
+
+    line_depth = depth_at(line_wave_lengths)
+    comparison = depth_at(
+        line_wave_lengths[:, np.newaxis] + COMPARISON_OFFSETS[np.newaxis, :]
+    )
+
+    #   Mean and standard deviation of the comparison positions within the
+    #   spectrum (computed by hand to avoid warnings at the spectrum edges)
+    valid = np.isfinite(comparison)
+    n_valid = np.sum(valid, axis=1)
+    enough = n_valid >= len(COMPARISON_OFFSETS) // 2
+    comparison = np.where(valid, comparison, 0.)
+    mean = np.full(len(line_wave_lengths), np.nan)
+    scatter = np.full(len(line_wave_lengths), np.nan)
+    mean[enough] = np.sum(comparison[enough], axis=1) / n_valid[enough]
+    deviation = np.where(
+        valid[enough], comparison[enough] - mean[enough, np.newaxis], 0.
+    )
+    scatter[enough] = np.sqrt(
+        np.sum(deviation ** 2, axis=1) / (n_valid[enough] - 1)
+    )
+    return line_depth, line_depth - mean, scatter
+
+
+def outside_telluric_bands(line_wave_lengths):
+    """
+        Mask that is `True` for lines outside the telluric bands
+    """
+    mask = np.ones(len(line_wave_lengths), dtype=bool)
+    for band_start, band_end in TELLURIC_BANDS:
+        mask &= ~((line_wave_lengths > band_start) & (line_wave_lengths < band_end))
+    return mask
+
+
+def outside_balmer_lines(line_wave_lengths):
+    """
+        Mask that is `True` for lines outside the cores and inner wings of
+        the hydrogen lines
+    """
+    mask = np.ones(len(line_wave_lengths), dtype=bool)
+    for balmer_line in BALMER_LINES:
+        mask &= np.abs(line_wave_lengths - balmer_line) > BALMER_EXCLUSION
+    return mask
+
+
+def independent_lines(line_wave_lengths, n_lines):
+    """
+        Indices of the first ``n_lines`` lines that are at least
+        ``MIN_SEPARATION_ION_TEST`` apart from all previously selected
+        lines. The lines must be sorted by decreasing strength.
+    """
+    selected = []
+    for index, wave in enumerate(line_wave_lengths):
+        if all(abs(wave - line_wave_lengths[other]) >= MIN_SEPARATION_ION_TEST
+               for other in selected):
+            selected.append(index)
+            if len(selected) == n_lines:
+                break
+    return np.array(selected, dtype=int)
+
+
+def strongest_lines(ion_lines, theta, n_lines):
+    """
+        Wavelengths and strengths (``loggf - theta * chi_low``) of the
+        ``n_lines`` strongest lines of an ion, sorted by decreasing strength
+    """
+    strength = (
+        ion_lines["loggf"] - theta * ion_lines["lower_state_eV"]
+    ).to_numpy()
+    order = np.argsort(strength)[::-1][:n_lines]
+    return ion_lines["wave_A"].to_numpy()[order], strength[order]
+
+
+def ion_evidence(ion_lines, wave_length, depths, claimed_wave_lengths):
+    """
+        Test whether the strongest lines of an ion are, on average, deeper
+        than the spectrum around them.
+
+        The lines are ranked by ``loggf - theta * chi_low`` (oscillator
+        strength and Boltzmann factor). Since the temperature of the star is
+        unknown, all theta values of ``THETA_GRID`` are tried. Since it is
+        also unknown how many lines of the ion are strong enough to be
+        seen, the significance is computed for the strongest 3, 4, ...,
+        ``N_LINES_ION_TEST`` lines. Both smoothing widths are tried as well
+        (``SMOOTHING_WIDTHS``). The most significant combination is kept.
+        Features explained by other ions (``claimed_wave_lengths``)
+        are skipped, so that blends do not count as evidence.
+
+        Parameters
+        ----------
+        ion_lines               : `pandas.DataFrame`
+            Lines of the ion (columns ``wave_A``, ``loggf``,
+            ``lower_state_eV``)
+
+        wave_length             : `numpy.ndarray`
+            Wavelength data of the spectrum
+
+        depths                  : `list` of `numpy.ndarray`
+            Depth spectra for the ``SMOOTHING_WIDTHS``, see
+            `line_depth_spectrum`
+
+        claimed_wave_lengths    : `numpy.ndarray`
+            Wavelengths of features explained by other ions
+
+        Returns
+        -------
+        significance            : `float`
+            Significance of the detection (in sigma), ``-inf`` if the ion
+            has not enough usable lines
+
+        theta                   : `float` or `None`
+            Theta that gives the most significant detection
+
+        n_lines                 : `integer`
+            Number of lines that give the most significant detection
+
+        depth_index             : `integer`
+            Index of the depth spectrum (smoothing width) that gives the
+            most significant detection
+    """
+    best = (-np.inf, None, 0, 0)
+    for theta, depth_index in itertools.product(
+            THETA_GRID, range(len(depths))):
+        line_wave_lengths, _ = strongest_lines(
+            ion_lines, theta, 10 * N_LINES_ION_TEST,
+        )
+
+        #   Skip telluric bands, hydrogen lines and claimed features
+        usable = (outside_telluric_bands(line_wave_lengths)
+                  & outside_balmer_lines(line_wave_lengths))
+        if claimed_wave_lengths.size:
+            distance = np.min(np.abs(
+                line_wave_lengths[:, np.newaxis]
+                - claimed_wave_lengths[np.newaxis, :]
+            ), axis=1)
+            usable &= distance > CLAIM_DISTANCE
+        line_wave_lengths = line_wave_lengths[usable]
+
+        _, excess, scatter = line_excess(
+            line_wave_lengths, wave_length, depths[depth_index],
+        )
+        valid = np.isfinite(excess) & np.isfinite(scatter)
+        selected = independent_lines(line_wave_lengths[valid], N_LINES_ION_TEST)
+        excess = excess[valid][selected]
+        scatter = scatter[valid][selected]
+        if len(excess) < 3:
+            continue
+
+        #   Significance for the strongest 3, 4, ... lines (the comparison
+        #   mean has an uncertainty of its own)
+        significance = np.cumsum(excess) / np.sqrt(
+            np.cumsum(scatter ** 2) * (1. + 1. / len(COMPARISON_OFFSETS))
+        )
+        n_lines = np.argmax(significance[2:]) + 3
+        if significance[n_lines - 1] > best[0]:
+            best = (significance[n_lines - 1], theta, n_lines, depth_index)
+    return best
+
+
+def ion_line_table(ion_lines, theta, n_reference, wave_length, depth):
+    """
+        Measured and expected depths of the strongest lines of an ion.
+
+        The expected depth is derived from the spectrum itself: the mean
+        excess depth of the ``n_reference`` strongest lines of the ion
+        (those that gave the detection, see `ion_evidence`), scaled with the
+        line strength according to ``CURVE_OF_GROWTH_SLOPE`` (at most by a
+        factor of 3 for lines stronger than the reference). This makes
+        the lines of different ions comparable without knowing the
+        temperature or the abundances.
+
+        Parameters
+        ----------
+        ion_lines           : `pandas.DataFrame`
+            Lines of the ion
+
+        theta               : `float`
+            Theta of the ion, see `ion_evidence`
+
+        n_reference         : `integer`
+            Number of lines used as reference, see `ion_evidence`
+
+        wave_length         : `numpy.ndarray`
+            Wavelength data of the spectrum
+
+        depth               : `numpy.ndarray`
+            Depth spectrum, see `line_depth_spectrum`
+
+        Returns
+        -------
+                            : `dict` of `numpy.ndarray`
+            ``wave``, ``depth``, ``excess``, ``expected`` and ``found``
+            (line significantly deeper than its vicinity) for each line
+    """
+    line_wave_lengths, strength = strongest_lines(
+        ion_lines, theta, 20 * N_LINES_ION_TEST,
+    )
+    keep = outside_telluric_bands(line_wave_lengths)
+    line_wave_lengths, strength = line_wave_lengths[keep], strength[keep]
+
+    line_depth, excess, scatter = line_excess(
+        line_wave_lengths, wave_length, depth,
+    )
+    valid = np.isfinite(excess) & np.isfinite(scatter)
+    line_wave_lengths, strength = line_wave_lengths[valid], strength[valid]
+    line_depth, excess, scatter = line_depth[valid], excess[valid], scatter[valid]
+
+    #   Reference: the strongest independent lines outside the hydrogen lines
+    expected = np.zeros(len(line_wave_lengths))
+    outside_balmer = np.flatnonzero(outside_balmer_lines(line_wave_lengths))
+    reference = outside_balmer[
+        independent_lines(line_wave_lengths[outside_balmer], max(n_reference, 3))
+    ]
+    if len(reference):
+        reference_excess = max(np.mean(excess[reference]), 0.)
+        reference_strength = np.mean(strength[reference])
+        expected = reference_excess * 10 ** np.minimum(
+            CURVE_OF_GROWTH_SLOPE * (strength - reference_strength), 0.5,
+        )
+
+    return {
+        "wave": line_wave_lengths,
+        "depth": line_depth,
+        "excess": excess,
+        "expected": expected,
+        "found": excess > LINE_DETECTION_SIGMA * scatter,
+    }
+
+
+def explained_features(table):
+    """
+        Wavelengths of the found lines that explain the observed feature on
+        their own, see ``CLAIM_FRACTION``
+    """
+    explains = table["found"] & (
+        table["expected"] >= CLAIM_FRACTION * table["excess"]
+    )
+    return table["wave"][explains]
+
+
+def detect_ions(ion_list, line_data, wave_length, depths, threshold):
+    """
+        Decide which of the requested ions are present in the spectrum.
+
+        The result does not depend on the order of the ions:
+
+        1. Each ion is tested on its own, see `ion_evidence`.
+        2. An ion is confirmed if it is still significant without the
+           features that the other significant ions can explain.
+        3. Ions that are significant but not confirmed in this way are only
+           seen in blends. They are accepted if they are still significant
+           without the features explained by the confirmed ions (the blend
+           partners are then unconfirmed as well, so both are marked).
+           Otherwise, their lines are explained by the confirmed ions.
+
+        Hydrogen is always accepted, since its broad lines do not fit this
+        test.
+
+        Parameters
+        ----------
+        ion_list            : `list` of `string`
+            Ions requested by the user
+
+        line_data           : `pandas.DataFrame`
+            Line data of the requested ions
+
+        wave_length         : `numpy.ndarray`
+            Wavelength data of the spectrum
+
+        depths              : `list` of `numpy.ndarray`
+            Depth spectra for the ``SMOOTHING_WIDTHS``, see
+            `line_depth_spectrum`
+
+        threshold           : `float`
+            Minimum significance (in sigma) to accept an ion. With ``0``,
+            all ions with usable lines are accepted.
+
+        Returns
+        -------
+        accepted            : `dict`
+            Accepted ions: key=ion, value=(significance, theta, number of
+            lines that gave the detection, index of the depth spectrum),
+            see `ion_evidence`
+
+        rejected            : `dict`
+            Rejected ions: key=ion, value=significance
+
+        claimed             : `numpy.ndarray`
+            Wavelengths of features explained by the accepted ions
+    """
+    lines_of_ion = {
+        ion: line_data.loc[line_data["element"] == ion]
+        for ion in ion_list if ion != "HI"
+    }
+
+    def is_significant(significance):
+        return threshold <= 0. or significance >= threshold
+
+    #   1. Each ion on its own
+    evidence = {
+        ion: ion_evidence(lines, wave_length, depths, np.empty(0))
+        for ion, lines in lines_of_ion.items()
+    }
+    candidates = [
+        ion for ion, (significance, theta, _, _) in evidence.items()
+        if theta is not None and is_significant(significance)
+    ]
+    explained = {}
+    for ion in candidates:
+        _, theta, n_reference, depth_index = evidence[ion]
+        table = ion_line_table(
+            lines_of_ion[ion], theta, n_reference,
+            wave_length, depths[depth_index],
+        )
+        explained[ion] = explained_features(table)
+
+    def significance_without(ion, other_ions):
+        claimed = np.concatenate(
+            [np.empty(0)] + [explained[other] for other in other_ions]
+        )
+        return ion_evidence(lines_of_ion[ion], wave_length, depths, claimed)[0]
+
+    #   2. Confirmed ions: significant without the features of all others
+    significance = {ion: value[0] for ion, value in evidence.items()}
+    confirmed = []
+    for ion in candidates:
+        significance_alone = significance_without(
+            ion, [other for other in candidates if other != ion],
+        )
+        if is_significant(significance_alone):
+            confirmed.append(ion)
+            significance[ion] = significance_alone
+
+    #   3. Ions seen in blends only
+    accepted_ions = list(confirmed)
+    for ion in candidates:
+        if ion in confirmed:
+            continue
+        significance[ion] = significance_without(ion, confirmed)
+        if is_significant(significance[ion]):
+            accepted_ions.append(ion)
+
+    accepted = {"HI": (np.inf, None, 0, 0)} if "HI" in ion_list else {}
+    for ion in accepted_ions:
+        accepted[ion] = (significance[ion], *evidence[ion][1:])
+    rejected = {
+        ion: significance[ion] for ion in lines_of_ion
+        if ion not in accepted
+    }
+    claimed = np.concatenate(
+        [np.empty(0)] + [explained[ion] for ion in accepted_ions]
+    )
+    return accepted, rejected, claimed
+
+
+def suggest_ions(line_data, ion_list, wave_length, depths, claimed,
+                 threshold):
+    """
+        Ions that were not requested, but whose lines are clearly found in
+        the spectrum (features explained by the accepted ions excluded).
+        Only ``SUGGESTION_CANDIDATES`` are tested.
+
+        Parameters
+        ----------
+        line_data           : `pandas.DataFrame`
+            Line data of all ions
+
+        ion_list            : `list` of `string`
+            Ions requested by the user
+
+        wave_length         : `numpy.ndarray`
+            Wavelength data of the spectrum
+
+        depths              : `list` of `numpy.ndarray`
+            Depth spectra for the ``SMOOTHING_WIDTHS``, see
+            `line_depth_spectrum`
+
+        claimed             : `numpy.ndarray`
+            Wavelengths of features explained by the accepted ions
+
+        threshold           : `float`
+            Minimum significance (in sigma) for a suggestion
+
+        Returns
+        -------
+                            : `dict`
+            key=ion, value=significance, sorted by decreasing significance
+    """
+    suggestions = {}
+    candidates = line_data.loc[
+        line_data["element"].isin(SUGGESTION_CANDIDATES)
+        & ~line_data["element"].isin(ion_list)
+    ]
+    for ion, ion_lines in candidates.groupby("element"):
+        significance = ion_evidence(
+            ion_lines, wave_length, depths, claimed,
+        )[0]
+        if significance >= threshold:
+            suggestions[ion] = significance
+    return dict(sorted(suggestions.items(), key=lambda item: -item[1]))
+
+
+def candidate_lines(ion, ion_lines, theta, n_reference, wave_length, depth,
+                    minimum_depth):
+    """
+        Lines of an accepted ion that are found in the spectrum, together
+        with their expected depth (see `ion_line_table`).
+
+        Parameters
+        ----------
+        ion                 : `string`
+            Ion identifier
+
+        ion_lines           : `pandas.DataFrame`
+            Lines of the ion
+
+        theta               : `float` or `None`
+            Theta of the ion, see `ion_evidence`. `None` for hydrogen.
+
+        n_reference         : `integer`
+            Number of lines used as reference, see `ion_line_table`
+
+        wave_length         : `numpy.ndarray`
+            Wavelength data of the spectrum
+
+        depth               : `numpy.ndarray`
+            Depth spectrum, see `line_depth_spectrum`
+
+        minimum_depth       : `float`
+            Minimum depth of a line below the continuum
+
+        Returns
+        -------
+                            : `list` of `tuple`
+            (wavelength, ion, expected depth) for each line, strongest
+            first
+    """
+    #   Hydrogen: always mark the lines, highest priority
+    if ion == "HI":
+        line_wave_lengths = ion_lines["wave_A"].to_numpy()
+        in_spectrum = ((line_wave_lengths > wave_length[0])
+                       & (line_wave_lengths < wave_length[-1]))
+        return [(wave, ion, np.inf) for wave in line_wave_lengths[in_spectrum]]
+
+    table = ion_line_table(ion_lines, theta, n_reference, wave_length, depth)
+    marked = (
+        table["found"]
+        & (table["depth"] > minimum_depth)
+        & (table["expected"] >= MIN_EXPLAINED_FRACTION * table["excess"])
+    )
+    candidates = sorted(
+        zip(table["wave"][marked], [ion] * np.sum(marked), table["expected"][marked]),
+        key=lambda candidate: -candidate[2],
+    )
+    return candidates[:MAX_LINES_PER_ION]
+
+
 def generate_lines_from_file(wave_length_array, flux, ion_list,
                              line_file="atomic_lines.tsv",
-                             percentage_line_flux_must_be_below_continuum=3.):
+                             percentage_line_flux_must_be_below_continuum=3.,
+                             ion_detection_threshold=5.):
     """
-        Read line file and prepare line_dict of the ions that are requested.
-        Gets the line_dict with the larges gaunt factors. The line_dict need to be
-        within the plot range.
+        Read line file and select the lines of the requested ions that
+        should be marked in the plot.
+
+        The temperature of the star is not known. Therefore, the observed
+        spectrum itself is used to decide which ions are present and which
+        line is the most likely one at a given position:
+
+        1. For each ion, the strongest lines are tested for being deeper
+           than the spectrum around them, see `detect_ions`. Ions without
+           significant detection are not marked (hydrogen is always
+           marked).
+        2. For the detected ions, lines are marked that are found in the
+           spectrum. If lines of several ions coincide, the one with the
+           largest expected depth is marked. If the expected depths are
+           comparable, all of them are marked (e.g. ``FeI/MgI``).
+        3. The number of labels is reduced so that the plot stays readable.
 
         Parameters
         ----------
         wave_length_array                               : `numpy.ndarray`
-            Wavelength data
+            Wavelength data (corrected for the radial velocity)
 
         flux                                            : `numpy.ndarray`
             Flux data
 
         ion_list                                        : `list` of `string`
-            Ions whose line_dict are to be extracted from the file.
+            Ions whose lines are to be extracted from the file.
 
         line_file                                       : `string`, optional
             Name/Path to the file with spectral line data
@@ -1745,27 +2401,28 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
             Percent the line flux must be lower than the continuum
             Default is ``3``.
 
+        ion_detection_threshold                         : `float`, optional
+            Significance (in sigma) the lines of an ion must reach together
+            for the ion to be marked. ``0`` considers all requested ions.
+            Default is ``5``.
+
         Returns
         -------
         line_dict                                       : `dict`
-            Line information: key=ion identifier, value=wavelength
+            Line information: key=ion identifier,
+            value=list of [wavelength, alignment parameter]
     """
-    #   Interpolate on wavelength and flux to allow determination of flux
-    #   level at the individual line positions
-    flux_interpolation_fit = interp1d(
-        wave_length_array,
-        flux,
-        fill_value=1,
-        bounds_error=False,
-    )
-
     #   Read line file and restrict data to a reasonable range
     try:
-        line_data = pd.read_csv(line_file, delimiter="\t")
-    except:
+        line_data = pd.read_csv(
+            line_file,
+            delimiter="\t",
+            usecols=["element", "wave_A", "loggf", "lower_state_eV"],
+        )
+    except (OSError, ValueError):
         print(
-            f"{Bcolors.WARNING}   Line file not found. Check variable "
-            f"'lineFile'. Specified was {line_file}. {Bcolors.ENDC}"
+            f"{Bcolors.WARNING}   Line file not found or not readable. Check "
+            f"variable 'line_file'. Specified was {line_file}. {Bcolors.ENDC}"
         )
         return {}
     line_data = line_data.loc[
@@ -1773,156 +2430,148 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
         ]
 
     #   Replace Arabic numbers with Roman numbers
+    #   (molecules such as ``TiO `` carry trailing whitespace in the file)
     line_data['element'] = line_data['element'].apply(
         replace_arabic_with_roman_numbers
+    ).str.strip()
+
+    #   Depth of the spectrum below the local continuum
+    wave_length_array = np.asarray(wave_length_array, dtype=float)
+    flux = np.asarray(flux, dtype=float)
+    sort_index = np.argsort(wave_length_array)
+    wave_length_array, flux = wave_length_array[sort_index], flux[sort_index]
+    finite = np.isfinite(wave_length_array) & np.isfinite(flux)
+    wave_length_array, flux = wave_length_array[finite], flux[finite]
+    depths = [
+        line_depth_spectrum(wave_length_array, flux, smoothing_width)
+        for smoothing_width in SMOOTHING_WIDTHS
+    ]
+
+    #   Which ions are present?
+    known_ions = set(line_data['element'])
+    unknown = [ion for ion in ion_list if ion not in known_ions]
+    requested = [ion for ion in ion_list if ion in known_ions]
+    requested_line_data = line_data.loc[line_data['element'].isin(requested)]
+    accepted, rejected, claimed = detect_ions(
+        requested,
+        requested_line_data,
+        wave_length_array,
+        depths,
+        ion_detection_threshold,
     )
 
-    #   Setup lists and a dict for the line data
-    line_dict = {}
-    line_wave_length_list = []
-    line_strength_list = []
-    line_ion_list = []
-
-    #   Restrict line data to strong line_dict and line_dict with the largest
-    #   gaunt factors
-    for ion in ion_list:
-        #   Restrict line data to current ion and the 25 strongest lines
-        line_data_subset = line_data.loc[line_data["element"] == ion]
-        line_data_subset = line_data_subset.sort_values('loggf').tail(25)
-
-        for _, row in line_data_subset.iterrows():
-            #   Get line wavelength and index of closest wavelength in wave
-            #   length array
-            line_wave_length = float(row["wave_A"])
-            line_index = np.argmin(
-                np.abs(wave_length_array - line_wave_length)
-            )
-
-            #   Mean flux around line wavelength
-            try:
-                mean_flux_around_line = np.mean(
-                    flux[line_index - 40:line_index + 40]
-                )
-            except IndexError:
-                continue
-
-            #   Skip weak (not deep) lines with except for of hydrogen lines
-            line_flux_criterion = ((100 - percentage_line_flux_must_be_below_continuum)
-                                   / 100 * mean_flux_around_line)
-            if flux_interpolation_fit(line_wave_length) > line_flux_criterion:
-                if row["element"] != 'HI':
-                    continue
-
-            #   Remove/skip lines with the same wavelength if there is one
-            #   with a larger gaunt factor
-            if line_wave_length in line_wave_length_list:
-                line_id = line_wave_length_list.index(line_wave_length)
-                if row["loggf"] > line_strength_list[line_id]:
-                    line_dict[line_ion_list[line_id]].remove(
-                        [line_wave_length, "center"]
-                    )
-
-                    line_wave_length_list.pop(line_id)
-                    line_strength_list.pop(line_id)
-                    line_ion_list.pop(line_id)
-                else:
-                    continue
-
-            #   Check if ion already exists in the `line_dict` dictionary
-            try:
-                line_dict[row["element"]]
-            except KeyError:
-                line_dict[row["element"]] = []
-
-            #   Fill list with line data
-            line_dict[row["element"]].append([line_wave_length, "center"])
-            line_wave_length_list.append(line_wave_length)
-            line_strength_list.append(float(row["loggf"]))
-            line_ion_list.append(row["element"])
-
-    #   Convert lists to arrays
-    line_wave_length_array = np.array(line_wave_length_list)
-    line_strength_array = np.array(line_strength_list)
-    ion_array = np.array(line_ion_list)
-
-    #   Remove line_dict that are too close to each other - keep strongest
-    for line_wave_length in line_wave_length_array:
-        #   Find close lines
-        mask = np.logical_and(
-            line_wave_length - 4 < line_wave_length_array,
-            line_wave_length_array < line_wave_length + 4
+    #   Candidate lines of all accepted ions
+    candidates = []
+    for ion, (_, theta, n_reference, depth_index) in accepted.items():
+        candidates += candidate_lines(
+            ion,
+            requested_line_data.loc[requested_line_data["element"] == ion],
+            theta,
+            n_reference,
+            wave_length_array,
+            depths[depth_index],
+            percentage_line_flux_must_be_below_continuum / 100.,
         )
-        if sum(mask) > 1:
-            #   Hydrogen is always the strongest line
-            line_index = np.argwhere(line_wave_length_array == line_wave_length)
-            if "HI" in ion_array[line_index]:
-                strongest_line = line_wave_length
-            else:
-                #   Find strong line based on gaunt factor
-                index_strongest_line = np.argmax(line_strength_array[mask])
-                strongest_line = line_wave_length_array[mask][index_strongest_line]
 
-            #   Get other lines next to the current line (weaker lines)
-            other_lines_wave_length = line_wave_length_array[mask]
-            other_lines_wave_length = other_lines_wave_length[other_lines_wave_length != strongest_line]
-
-            #   Remove the other lines
-            for other_line_wave_length in other_lines_wave_length:
-                index_other_line = np.argwhere(
-                    line_wave_length_array == other_line_wave_length
-                )[0][0]
-                line_dict[ion_array[index_other_line]].remove(
-                    [line_wave_length_array[index_other_line], "center"]
-                )
-
-                line_wave_length_array = np.delete(
-                    line_wave_length_array,
-                    index_other_line
-                )
-                line_strength_array = np.delete(
-                    line_strength_array,
-                    index_other_line
-                )
-                # line_strength_list = np.delete(line_strength_array, index_other_line)
-                ion_array = np.delete(ion_array, index_other_line)
-
-    #   Set horizontal alignment for identifier string, if lines are too close
-    for ion, line_list in line_dict.items():
-        for line in line_list:
-            #   Line wave length
-            line_wave_length = line[0]
-
-            #   Find close lines
-            # if sum(np.logical_and(line_wave_length_array > l - 0.5, line_wave_length_array < l + 0.5)) > 1:
-            # np.delete(line_wave_length_array, line_wave_length_array == l)
-            # line_dict[element].remove([l, "center"])
-            # continue
-
-            #   Identify close lines
-            mask = np.logical_and(
-                line_wave_length_array > line_wave_length - 10,
-                line_wave_length_array < line_wave_length + 10
+    #   One label per feature (strongest expected line first). Further ions
+    #   with comparable expected depth are added, since the decision would
+    #   be arbitrary.
+    candidates.sort(key=lambda candidate: -candidate[2])
+    labels = []
+    for wave, ion, expected_depth in candidates:
+        close_labels = [
+            label for label in labels
+            if abs(label["wave"] - wave) < BLEND_DISTANCE
+        ]
+        if not close_labels:
+            labels.append(
+                {"wave": wave, "ions": [ion], "expected": expected_depth}
             )
-            if sum(mask) > 1:
-                other_lines_wave_length = line_wave_length_array[mask]
-                other_lines_wave_length = other_lines_wave_length[
-                    other_lines_wave_length != line_wave_length
-                ]
+            continue
+        label = min(close_labels, key=lambda other: abs(other["wave"] - wave))
+        if (ion not in label["ions"]
+                and len(label["ions"]) < MAX_IONS_PER_LABEL
+                and expected_depth >= BLEND_FRACTION * label["expected"]):
+            label["ions"].append(ion)
 
-                #   Set alignment according to line wavelength
-                for other_line_wave_length in other_lines_wave_length:
-                    line_index = np.argwhere(
-                        line_wave_length_array == other_line_wave_length
-                    )[0][0]
-                    other_ion = ion_array[line_index]
-                    other_ion_wave_lengths = np.array(line_dict[other_ion])[:, 0]
-                    index_wave_length = list(other_ion_wave_lengths).index(
-                        str(other_line_wave_length)
-                    )
-                    if other_line_wave_length > line_wave_length:
-                        line_dict[other_ion][index_wave_length][1] = "left"
-                    else:
-                        line_dict[other_ion][index_wave_length][1] = "right"
+    #   Limit the number of labels close to each other (strongest first)
+    selected = []
+    for label in labels:
+        n_close = sum(
+            abs(other["wave"] - label["wave"]) < LABEL_WINDOW
+            for other in selected
+        )
+        if n_close < MAX_LINES_SAME_WINDOW:
+            selected.append(label)
+
+    #   Report
+    n_marked = {ion: 0 for ion in ion_list}
+    for label in selected:
+        for ion in label["ions"]:
+            n_marked[ion] += 1
+    print(
+        f"{Bcolors.BOLD}   Line identification (significance of the "
+        f"detection in the spectrum):{Bcolors.ENDC}"
+    )
+    for ion in ion_list:
+        if ion in unknown:
+            message = f"{Bcolors.WARNING}no lines in the line file"
+        elif ion == "HI":
+            message = f"always marked, {n_marked[ion]} line(s) marked"
+        elif ion in accepted:
+            message = f"{accepted[ion][0]:4.1f} sigma, "
+            if n_marked[ion]:
+                message += f"{n_marked[ion]} line(s) marked"
+            else:
+                message += (f"{Bcolors.WARNING}no single line clearly visible"
+                            f" -> not marked")
+        elif np.isfinite(rejected[ion]):
+            message = (f"{rejected[ion]:4.1f} sigma, {Bcolors.WARNING}not "
+                       f"found in the spectrum -> not marked")
+        else:
+            message = (f"{Bcolors.WARNING}no usable lines in the spectral "
+                       f"range -> not marked")
+        print(f"      {ion:<8}: {message}{Bcolors.ENDC}")
+    if rejected:
+        print(
+            "      Ions not found are only marked if "
+            "'ion_detection_threshold' is lowered (or use 'manual_lines')."
+        )
+
+    #   Suggest further ions that are clearly present
+    suggestions = suggest_ions(
+        line_data, ion_list, wave_length_array, depths, claimed,
+        max(ion_detection_threshold, MIN_SIGNIFICANCE_SUGGESTION),
+    )
+    if suggestions:
+        print(
+            f"{Bcolors.OKBLUE}   Further ions found in the spectrum (not "
+            f"requested): "
+            + ", ".join(f"{ion} ({value:.1f} sigma)"
+                        for ion, value in suggestions.items())
+            + f"{Bcolors.ENDC}"
+        )
+
+    #   Set horizontal alignment of the label: point away from the closest
+    #   neighbouring label
+    selected.sort(key=lambda label: label["wave"])
+    line_dict = {}
+    for index, label in enumerate(selected):
+        distance_left = (label["wave"] - selected[index - 1]["wave"]
+                         if index > 0 else np.inf)
+        distance_right = (selected[index + 1]["wave"] - label["wave"]
+                          if index < len(selected) - 1 else np.inf)
+        if min(distance_left, distance_right) > 10.:
+            alignment = "center"
+        elif distance_right < distance_left:
+            alignment = "right"
+        else:
+            alignment = "left"
+
+        identifier = "/".join(label["ions"])
+        line_dict.setdefault(identifier, []).append(
+            [label["wave"], alignment]
+        )
 
     return line_dict
 
@@ -2371,6 +3020,7 @@ if __name__ == '__main__':
             ions,
             line_file=line_file,
             percentage_line_flux_must_be_below_continuum=percentage_line_flux_must_be_below_continuum,
+            ion_detection_threshold=ion_detection_threshold,
         )
 
         plot_panels_fabian(
@@ -2535,6 +3185,7 @@ if __name__ == '__main__':
                 ions,
                 line_file=line_file,
                 percentage_line_flux_must_be_below_continuum=percentage_line_flux_must_be_below_continuum,
+            ion_detection_threshold=ion_detection_threshold,
             )
 
             plot_panels_fabian(

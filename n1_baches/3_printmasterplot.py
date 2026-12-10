@@ -77,16 +77,18 @@ norm_version: str = 'median_max_window'
 #   Possibilities: True or False
 #   If `False` the orders will be merged first and the merged spectrum will
 #   be normalized afterward.
-#   (norm_version = specutils_continuum)
+#   DEPRECATED: normalizing the individual orders gives clearly worse results
+#   than merging first and will be removed. Requires specutils.
 norm_individual: bool = False
 # norm_individual: bool = True
 
 #   Width [Å] around the hydrogen lines that is excluded from the continuum
 #   estimate (norm_version = median_max_window). Hot stars (O to early F)
 #   have Balmer wings of several 10 Å that would otherwise be partly
-#   normalized away; for those, a value of about 50 is suitable. For cooler
-#   stars, use 0, since the continuum interpolated over the excluded range
-#   is less accurate there.
+#   normalized away; for those, a value of about 50 is suitable (also needed
+#   for meaningful equivalent widths of the hydrogen lines in the line
+#   table). For cooler stars, use 0, since the continuum interpolated over
+#   the excluded range is less accurate there.
 balmer_wing_width: float = 0.
 
 #   Order of the polynomial used to normalize the spectra
@@ -2181,7 +2183,8 @@ def candidate_lines(ion, ion_lines, theta, n_reference, wave_length, depth,
 def generate_lines_from_file(wave_length_array, flux, ion_list,
                              line_file="atomic_lines.tsv",
                              percentage_line_flux_must_be_below_continuum=3.,
-                             ion_detection_threshold=5.):
+                             ion_detection_threshold=5.,
+                             add_suggested_ions=False):
     """
         Read line file and select the lines of the requested ions that
         should be marked in the plot.
@@ -2223,6 +2226,12 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
             Significance (in sigma) the lines of an ion must reach together
             for the ion to be marked. ``0`` considers all requested ions.
             Default is ``5``.
+
+        add_suggested_ions                              : `boolean`, optional
+            If ``True``, the ions found in the spectrum that were not
+            requested (see `suggest_ions`) are marked as well. Hydrogen is
+            then always marked.
+            Default is ``False``.
 
         Returns
         -------
@@ -2282,6 +2291,28 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
         depths,
         ion_detection_threshold,
     )
+
+    #   Further ions that are clearly present
+    suggestions = suggest_ions(
+        line_data, ion_list, wave_length_array, depths, claimed,
+        max(ion_detection_threshold, MIN_SIGNIFICANCE_SUGGESTION),
+    )
+    added_ions = []
+    if add_suggested_ions:
+        added_ions = list(suggestions)
+        if "HI" not in ion_list and "HI" in known_ions:
+            added_ions.insert(0, "HI")
+        ion_list = list(ion_list) + added_ions
+        requested = requested + added_ions
+        requested_line_data = line_data.loc[line_data['element'].isin(requested)]
+        accepted, rejected, claimed = detect_ions(
+            requested,
+            requested_line_data,
+            wave_length_array,
+            depths,
+            ion_detection_threshold,
+        )
+        suggestions = {}
 
     #   Candidate lines of all accepted ions
     candidates = []
@@ -2355,6 +2386,8 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
         else:
             message = (f"{Bcolors.WARNING}no usable lines in the spectral "
                        f"range -> not marked")
+        if ion in added_ions:
+            message += " (added automatically)"
         print(f"      {ion:<8}: {message}{Bcolors.ENDC}")
     if rejected:
         print(
@@ -2363,10 +2396,6 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
         )
 
     #   Suggest further ions that are clearly present
-    suggestions = suggest_ions(
-        line_data, ion_list, wave_length_array, depths, claimed,
-        max(ion_detection_threshold, MIN_SIGNIFICANCE_SUGGESTION),
-    )
     if suggestions:
         print(
             f"{Bcolors.OKBLUE}   Further ions found in the spectrum (not "
@@ -2426,6 +2455,338 @@ def merge_line_dicts(automatic_lines, manual_lines):
     return merged_lines
 
 
+#   Line measurements for the line table. The typical line width of the
+#   spectrum is determined first from fits with a free width: window +- the
+#   first value [Å] of ``FIT_FIRST_PASSES``, Gaussian sigma up to the second
+#   value [Å]. If the typical width reaches this limit (broad lines, e.g.
+#   fast rotators), the next pass is used. Then each line is fitted with a
+#   sigma within ``FIT_SIGMA_FACTORS`` times the typical sigma and a window
+#   of +-``FIT_WINDOW_SIGMAS`` typical sigmas (at least
+#   ``FIT_MIN_HALF_WIDTH`` [Å]). The window is always clearly larger than
+#   the largest allowed sigma, since the local continuum level is fitted as
+#   well. The fitted center may deviate by ``FIT_CENTER_TOLERANCE`` [Å] from
+#   the laboratory wavelength. Hydrogen lines are integrated over
+#   +-``HYDROGEN_HALF_WIDTH`` [Å].
+FIT_FIRST_PASSES = [(1.5, 0.6), (6., 2.4)]
+FIT_MIN_SIGMA = 0.05
+FIT_SIGMA_FACTORS = (0.3, 1.5)
+FIT_WINDOW_SIGMAS = 4.
+FIT_MIN_HALF_WIDTH = 0.6
+FIT_CENTER_TOLERANCE = 0.4
+HYDROGEN_HALF_WIDTH = 10.
+
+
+def gaussian_absorption(wave_length, continuum, depth, center, sigma):
+    """
+        Gaussian absorption line on a constant continuum (``depth`` relative
+        to the continuum)
+    """
+    return continuum * (
+        1. - depth * np.exp(-0.5 * ((wave_length - center) / sigma) ** 2)
+    )
+
+
+def fit_line(wave_length, normalized_flux, line_wave_length, half_width,
+             sigma_range):
+    """
+        Fit a Gaussian absorption line on a constant local continuum to the
+        normalized spectrum
+
+        Parameters
+        ----------
+        wave_length         : `numpy.ndarray`
+            Wavelength data
+
+        normalized_flux     : `numpy.ndarray`
+            Normalized flux data (continuum = 1)
+
+        line_wave_length    : `float`
+            Laboratory wavelength of the line
+
+        half_width          : `float`
+            Half width [Å] of the fit window
+
+        sigma_range         : `tuple` of `float`
+            Allowed range of the Gaussian sigma [Å]
+
+        Returns
+        -------
+                            : `dict` or `None`
+            ``center``, ``depth`` (relative to the local continuum),
+            ``depth_error``, ``sigma``, ``fwhm``, ``equivalent_width`` and
+            ``equivalent_width_error`` (all in Å, except the depth), `None`
+            if the fit failed
+    """
+    window = ((np.abs(wave_length - line_wave_length) < half_width)
+              & np.isfinite(normalized_flux))
+    if np.sum(window) < 5:
+        return None
+    x = wave_length[window]
+    y = normalized_flux[window]
+    continuum = float(np.clip(np.percentile(y, 80), 0.5, 1.5))
+    start = [
+        continuum,
+        float(np.clip(1. - np.min(y) / continuum, 0.01, 0.99)),
+        line_wave_length,
+        float(np.sqrt(sigma_range[0] * sigma_range[1])),
+    ]
+    bounds = (
+        [0.5, 0., line_wave_length - FIT_CENTER_TOLERANCE, sigma_range[0]],
+        [1.5, 1., line_wave_length + FIT_CENTER_TOLERANCE, sigma_range[1]],
+    )
+    try:
+        parameters, covariance = optimize.curve_fit(
+            gaussian_absorption, x, y, p0=start, bounds=bounds,
+        )
+    except (RuntimeError, ValueError):
+        return None
+
+    _, depth, center, sigma = parameters
+    factor = np.sqrt(2. * np.pi)
+    variance = factor ** 2 * (
+        sigma ** 2 * covariance[1, 1] + depth ** 2 * covariance[3, 3]
+        + 2. * depth * sigma * covariance[1, 3]
+    )
+    return {
+        "center": center,
+        "depth": depth,
+        "depth_error": np.sqrt(max(covariance[1, 1], 0.)),
+        "sigma": sigma,
+        "fwhm": 2. * np.sqrt(2. * np.log(2.)) * sigma,
+        "equivalent_width": factor * depth * sigma,
+        "equivalent_width_error": (
+            np.sqrt(variance) if np.isfinite(variance) and variance >= 0.
+            else np.nan
+        ),
+    }
+
+
+def typical_line_sigma(wave_length, normalized_flux, line_wave_lengths):
+    """
+        Typical Gaussian sigma [Å] of the lines in the spectrum: median of
+        the fits with a free width of the lines that are clearly detected
+        (depth at least 3 times its uncertainty), see ``FIT_FIRST_PASSES``
+
+        Returns
+        -------
+                            : `float` or `None`
+            Typical sigma, `None` if less than 3 lines could be fitted
+    """
+    typical_sigma = None
+    for half_width, maximum_sigma in FIT_FIRST_PASSES:
+        sigmas = []
+        for line_wave_length in line_wave_lengths:
+            fit = fit_line(
+                wave_length, normalized_flux, line_wave_length,
+                half_width, (FIT_MIN_SIGMA, maximum_sigma),
+            )
+            if fit is not None and fit["depth"] > 3. * fit["depth_error"]:
+                sigmas.append(fit["sigma"])
+        if len(sigmas) < 3:
+            return typical_sigma
+        typical_sigma = float(np.median(sigmas))
+        if typical_sigma < 0.9 * maximum_sigma:
+            break
+    return typical_sigma
+
+
+def integrated_equivalent_width(wave_length, normalized_flux,
+                                line_wave_length, half_width):
+    """
+        Equivalent width [Å] from the integration of the flux over
+        +-``half_width`` around the line (for broad lines such as the
+        hydrogen lines). The local continuum level is the 80th percentile of
+        the flux between ``half_width`` and ``2 * half_width`` from the line.
+        In cool stars, metal lines within the window are included.
+    """
+    valid = np.isfinite(normalized_flux)
+    distance = np.abs(wave_length - line_wave_length)
+    window = valid & (distance < half_width)
+    outside = valid & (distance >= half_width) & (distance < 2. * half_width)
+    if np.sum(window) < 5 or np.sum(outside) < 5:
+        return np.nan
+    continuum = np.percentile(normalized_flux[outside], 80)
+    x = wave_length[window]
+    y = 1. - normalized_flux[window] / continuum
+    return float(np.sum(0.5 * (y[1:] + y[:-1]) * np.diff(x)))
+
+
+def line_table(wave_length, flux, lines_dict, normalize):
+    """
+        Measure the marked lines: fitted center, velocity offset, depth,
+        FWHM, equivalent width and significance of the line
+
+        The equivalent widths refer to the normalized spectrum. Lines that
+        are blended with other lines (identifier with ``/`` or close
+        neighbors) have less reliable values.
+
+        Parameters
+        ----------
+        wave_length         : `numpy.ndarray`
+            Wavelength data (corrected for the radial velocity)
+
+        flux                : `numpy.ndarray`
+            Flux data
+
+        lines_dict          : `dict`
+            Marked lines: key=identifier, value=list of [wavelength,
+            alignment parameter]
+
+        normalize           : `boolean`
+            If ``False``, the spectrum is normalized for the measurement.
+
+        Returns
+        -------
+                            : `pandas.DataFrame`
+            One row per line, sorted by wavelength
+    """
+    wave_length = np.asarray(wave_length, dtype=float)
+    normalized_flux = np.asarray(flux, dtype=float)
+    if not normalize:
+        normalized_flux, _ = normalize_spectrum_fabian(
+            wave_length, normalized_flux,
+        )
+    depth_spectrum = line_depth_spectrum(
+        wave_length, normalized_flux, SMOOTHING_WIDTHS[0],
+    )
+
+    #   Typical line width of the spectrum (metal lines)
+    metal_lines = [
+        float(location[0])
+        for identifier, locations in lines_dict.items() if identifier != "HI"
+        for location in locations
+        if wave_length[0] < float(location[0]) < wave_length[-1]
+    ]
+    typical_sigma = typical_line_sigma(
+        wave_length, normalized_flux, metal_lines,
+    )
+    if typical_sigma is None:
+        fit_half_width, maximum_sigma = FIT_FIRST_PASSES[0]
+        sigma_range = (FIT_MIN_SIGMA, maximum_sigma)
+    else:
+        fit_half_width = max(
+            FIT_WINDOW_SIGMAS * typical_sigma, FIT_MIN_HALF_WIDTH,
+        )
+        sigma_range = (
+            max(FIT_SIGMA_FACTORS[0] * typical_sigma, FIT_MIN_SIGMA),
+            FIT_SIGMA_FACTORS[1] * typical_sigma,
+        )
+
+    rows = []
+    for identifier, locations in lines_dict.items():
+        for location in locations:
+            line_wave_length = float(location[0])
+            if not wave_length[0] < line_wave_length < wave_length[-1]:
+                continue
+            _, excess, scatter = line_excess(
+                np.array([line_wave_length]), wave_length, depth_spectrum,
+            )
+            row = {
+                "identifier": identifier,
+                "wavelength_lab_A": line_wave_length,
+                "wavelength_fit_A": np.nan,
+                "velocity_offset_km_s": np.nan,
+                "depth": np.nan,
+                "fwhm_A": np.nan,
+                "equivalent_width_mA": np.nan,
+                "equivalent_width_error_mA": np.nan,
+                "significance_sigma": excess[0] / scatter[0],
+                "method": "",
+            }
+            if identifier == "HI":
+                row["equivalent_width_mA"] = 1000. * integrated_equivalent_width(
+                    wave_length, normalized_flux, line_wave_length,
+                    HYDROGEN_HALF_WIDTH,
+                )
+                row["method"] = f"integrated +-{HYDROGEN_HALF_WIDTH:g} A"
+            else:
+                fit = fit_line(
+                    wave_length, normalized_flux, line_wave_length,
+                    fit_half_width, sigma_range,
+                )
+                if fit is None:
+                    row["method"] = "fit failed"
+                else:
+                    row.update({
+                        "wavelength_fit_A": fit["center"],
+                        "velocity_offset_km_s": (
+                            (fit["center"] - line_wave_length)
+                            / line_wave_length * c / 1000.
+                        ),
+                        "depth": fit["depth"],
+                        "fwhm_A": fit["fwhm"],
+                        "equivalent_width_mA": 1000. * fit["equivalent_width"],
+                        "equivalent_width_error_mA": (
+                            1000. * fit["equivalent_width_error"]
+                        ),
+                        "method": "Gaussian fit",
+                    })
+            rows.append(row)
+
+    table = pd.DataFrame(rows, columns=[
+        "identifier", "wavelength_lab_A", "wavelength_fit_A",
+        "velocity_offset_km_s", "depth", "fwhm_A", "equivalent_width_mA",
+        "equivalent_width_error_mA", "significance_sigma", "method",
+    ])
+    return table.sort_values("wavelength_lab_A", ignore_index=True)
+
+
+def write_line_table(table, file_path):
+    """
+        Write the line table as CSV file
+
+        Parameters
+        ----------
+        table               : `pandas.DataFrame`
+            Line table, see `line_table`
+
+        file_path           : `string`
+            Path to the CSV file
+    """
+    print(f"      Write line table{Bcolors.OKBLUE} {file_path} {Bcolors.ENDC}")
+    table.to_csv(file_path, index=False, float_format="%.4g")
+
+
+#   Overlap of neighboring panels (fraction of the panel width)
+PANEL_OVERLAP = 0.02
+
+
+def signal_to_noise_ratio(flux):
+    """
+        Signal-to-noise ratio of a spectrum with the DER_SNR algorithm
+        (Stoehr et al. 2008): median flux divided by the noise estimated
+        from the differences between pixels two pixels apart, which is
+        robust against the correlation of neighboring pixels after
+        rebinning. Only continuum regions are used (median filtered flux
+        above its median), since resolved absorption lines would otherwise
+        count as noise. The selection uses the filtered flux, so that it
+        does not bias the noise.
+
+        Parameters
+        ----------
+        flux                : `numpy.ndarray`
+            Flux data
+
+        Returns
+        -------
+                            : `float`
+            Signal-to-noise ratio (NaN for less than 20 valid points)
+    """
+    flux = np.asarray(flux, dtype=float)
+    flux = flux[np.isfinite(flux)]
+    if len(flux) < 20:
+        return np.nan
+    smoothed = median_filter(flux, size=7, mode='nearest')
+    continuum_region = (smoothed >= np.median(smoothed))[2:-2]
+    second_differences = np.abs(2. * flux[2:-2] - flux[:-4] - flux[4:])
+    noise = 1.482602 / np.sqrt(6.) * np.median(
+        second_differences[continuum_region]
+    )
+    if noise <= 0.:
+        return np.nan
+    return np.median(flux[2:-2][continuum_region]) / noise
+
+
 def plot_panels_fabian(wave_length, flux, object_name, normalize,
                        lines_to_mark, n_panels=21, merge_type='',
                        continuum=None, n_panels_per_page=5,
@@ -2481,18 +2842,19 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
     file_path = f"output/spectrum_panels_{merge_type}-merged_{object_name}.pdf"
     pdf_file = PdfPages(file_path)
 
-    #   Limit to a range which can be divided by ``n_panels``
-    while len(flux) % n_panels != 0:
-        wave_length = wave_length[:-1]
-        flux = flux[:-1]
-        if continuum is not None:
-            continuum = continuum[:-1]
-
-    #   Split data into ``n_panels`` ranges
-    wave_split = np.split(wave_length, n_panels)
-    flux_split = np.split(flux, n_panels)
+    #   Split data into ``n_panels`` ranges, which overlap by
+    #   ``PANEL_OVERLAP`` on both sides, so that lines at the panel edges are
+    #   completely visible in at least one panel
+    boundaries = np.linspace(0, len(flux), n_panels + 1).astype(int)
+    overlap = int(PANEL_OVERLAP * len(flux) / n_panels)
+    panel_slices = [
+        slice(max(start - overlap, 0), min(end + overlap, len(flux)))
+        for start, end in zip(boundaries[:-1], boundaries[1:])
+    ]
+    wave_split = [wave_length[panel] for panel in panel_slices]
+    flux_split = [flux[panel] for panel in panel_slices]
     if continuum is not None:
-        cont_split = np.split(continuum, n_panels)
+        cont_split = [continuum[panel] for panel in panel_slices]
     else:
         cont_split = [0 for _ in wave_split]
 
@@ -2567,6 +2929,19 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
                 telluric_label = None
 
         current_axis.legend(loc="lower right")
+
+        #   Signal-to-noise ratio of the panel
+        signal_to_noise = signal_to_noise_ratio(flux_element)
+        if np.isfinite(signal_to_noise):
+            current_axis.text(
+                0.01,
+                0.05,
+                f"S/N ≈ {signal_to_noise:.0f}",
+                transform=current_axis.transAxes,
+                fontsize=9,
+                zorder=6,
+                bbox=dict(facecolor="white", edgecolor="none", alpha=0.7),
+            )
 
         #   Set plot title, labels, etc.
         figure.suptitle(
@@ -2681,7 +3056,7 @@ def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
                      normalize, velocity_correction, ion_list, line_file,
                      manual_lines, percentage_line_flux_must_be_below_continuum,
                      ion_detection_threshold, n_panels, n_panels_per_page,
-                     velocity_text=""):
+                     velocity_text="", add_suggested_ions=False):
     """
         Correct a merged spectrum for the radial velocity, identify the lines
         and create the plots
@@ -2733,6 +3108,10 @@ def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
         velocity_text                                   : `string`, optional
             Note on the velocity correction shown in the panel plots
             Default is ``""``.
+
+        add_suggested_ions                              : `boolean`, optional
+            Mark also the ions found in the spectrum that were not requested
+            Default is ``False``.
     """
     #   Correct for radial velocity
     wave_length = correct_for_radial_velocity(
@@ -2761,6 +3140,16 @@ def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
         line_file=line_file,
         percentage_line_flux_must_be_below_continuum=percentage_line_flux_must_be_below_continuum,
         ion_detection_threshold=ion_detection_threshold,
+        add_suggested_ions=add_suggested_ions,
+    )
+
+    lines = merge_line_dicts(lines, manual_lines)
+
+    #   Measure the marked lines
+    table = line_table(wave_length, flux, lines, normalize)
+    write_line_table(
+        table,
+        f"output/lines_{merge_type}-merged_{object_name}.csv",
     )
 
     #   Plot merged data in individual panels
@@ -2769,7 +3158,7 @@ def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
         flux,
         object_name,
         normalize,
-        merge_line_dicts(lines, manual_lines),
+        lines,
         n_panels=n_panels,
         merge_type=merge_type,
         continuum=continuum,
@@ -2905,6 +3294,11 @@ if __name__ == '__main__':
         wave_list, flux_list = read_baches(file_with_orders)
 
         if normalize and norm_individual:
+            print(
+                f"{Bcolors.WARNING}   'norm_individual = True' is deprecated "
+                f"and will be removed: normalizing the individual orders gives "
+                f"clearly worse results than merging first.{Bcolors.ENDC}"
+            )
             ###
             #   Normalize individual orders and merge afterwards
             #

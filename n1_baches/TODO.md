@@ -7,38 +7,30 @@ that repository), so rerun the generator after changes. Points that are
 automated only in the supervisor version are listed in
 `reduction_scripts_supervisors/n1/TODO.md`.
 
-## Analysis output
-
-- **Line table**: write the marked lines as a CSV (ion, laboratory
-  wavelength, observed depth, equivalent width, significance, blend
-  partners). To be decided: is measuring the lines part of the students'
-  task (then only in the supervisor version)?
-- **S/N per panel**: estimate the S/N from the continuum scatter and
-  print it in each panel. This helps to judge which lines are reliable.
-
 ## Data quality
 
 - **Spikes in the spectra**: the raw orders contain single pixels with
   extreme values (up to +-6e5 ADU, mainly at the order edges), and the
   normalized MIDAS spectrum of OST 179 still has about 100 pixels with
-  negative flux. The line identification is robust against them
-  (interpolation of pixels with flux <= 0, limited contribution of a single
-  line), but the plots still show them. A despiking step before the
+  negative flux. The line identification and the line table are robust
+  against them, but the plots still show them. A despiking step before the
   normalization could clean up the plots.
-- **Normalization of the individual orders** (`norm_individual = True`,
-  specutils): clearly worse than merging first (OST 179: FeI 2 sigma
-  instead of 6 sigma). Check whether the option is still needed.
+- **Hydrogen equivalent widths**: without `balmer_wing_width`, the
+  normalization removes part of the Balmer wings of hot stars, so the
+  equivalent widths in the line table are too small. In cool stars, the
+  integration window contains metal lines.
+- **Remove `norm_individual`** (deprecated, specutils): after the next
+  lab course term, if nobody needs it.
 
 ## Code structure
 
 - **Regression test**: a small test with reference spectra (e.g. OST 179,
-  Deneb, Alkaid), which checks the detected ions and the number of marked
-  lines. A test harness exists outside the repository so far.
+  Deneb, Alkaid, Star 3), which checks the detected ions, the number of
+  marked lines and the line widths and velocity offsets in the line table.
+  A test harness exists outside the repository so far. Open question:
+  where to keep the test spectra (several MB).
 
 ## Plot layout
 
 - **Staggered labels**: place neighboring labels at alternating heights
   instead of dropping labels (`MAX_LINES_SAME_WINDOW`).
-- **Wavelength-based panels**: panels with a fixed wavelength range
-  (e.g. 50 Å) and a small overlap instead of a fixed number of panels, so
-  that lines at panel edges are not cut.

@@ -1,59 +1,39 @@
 # TODO: 3_printmasterplot.py
 
-Open improvements for the student script. They apply equally to the
-supervisor version `reduction_scripts_supervisors/n1/3_printmasterplot_supervisors.py`
-(make changes to the common parts in both scripts). Points that are deliberately
+Open improvements for the student script. The supervisor version
+`reduction_scripts_supervisors/n1/3_printmasterplot_supervisors.py` is
+generated from this script (`make_3_printmasterplot_supervisors.py` in
+that repository), so rerun the generator after changes. Points that are
 automated only in the supervisor version are listed in
 `reduction_scripts_supervisors/n1/TODO.md`.
-
-Done in v2.2 (points 1-5 of the review): barycentric correction bug fixes,
-PDF page order (PdfPages instead of PyPDF2), merging of `manual_lines`, line
-selection within the spectral range (incl. H delta), percentile-based
-continuum with optional Balmer exclusion.
-
-## Data reduction
-
-- **Order merging (PYTHON branch, `individual_orders = True`)**
-  - The merged spectrum should be resampled onto a uniform wavelength grid.
-  - Use linear instead of cubic interpolation (`interp1d(kind='cubic')`),
-    which overshoots at spikes and order edges.
-  - Make the hard-coded trim of the first order (`wave_cleaned[600:]`) a
-    configuration option or determine it from the data.
-
-- **Minor items**
-  - Unknown `norm_version` in the PYTHON branch: `continuum` is not
-    defined (NameError) and `merged_wave`/`merged_flux` remain astropy
-    quantities. Set `continuum = None` and convert to `.value` as in the
-    MIDAS branch, or reject unknown values at the start.
-  - `check_file_name` only swaps `.fit`/`.FIT` and continues even if the
-    file does not exist. Abort with a clear message instead.
-  - `fits.open` without closing the file in the read functions
-    (`read_baches` and `read_baches_merged`). Use `with fits.open(...)`.
-  - Typo in the plot title: "sodium 5589 duplett" should be "sodium D
-    doublet (5890/5896 Å)".
 
 ## Analysis output
 
 - **Line table**: write the marked lines as a CSV (ion, laboratory
   wavelength, observed depth, equivalent width, significance, blend
-  partners), which the students can use for their protocol.
-- **Telluric bands**: shade the O2/H2O bands (`TELLURIC_BANDS`) in the
-  panel plots, so that they are not mistaken for stellar lines.
+  partners). To be decided: is measuring the lines part of the students'
+  task (then only in the supervisor version)?
 - **S/N per panel**: estimate the S/N from the continuum scatter and
   print it in each panel. This helps to judge which lines are reliable.
 
+## Data quality
+
+- **Spikes in the spectra**: the raw orders contain single pixels with
+  extreme values (up to +-6e5 ADU, mainly at the order edges), and the
+  normalized MIDAS spectrum of OST 179 still has about 100 pixels with
+  negative flux. The line identification is robust against them
+  (interpolation of pixels with flux <= 0, limited contribution of a single
+  line), but the plots still show them. A despiking step before the
+  normalization could clean up the plots.
+- **Normalization of the individual orders** (`norm_individual = True`,
+  specutils): clearly worse than merging first (OST 179: FeI 2 sigma
+  instead of 6 sigma). Check whether the option is still needed.
+
 ## Code structure
 
-- **MIDAS/PYTHON branches**: the main program duplicates normalization,
-  RV correction, plotting and line identification. Move this into a common
-  function `process_spectrum(...)`.
-- **Remove legacy code**: `panel_version = 'old'`, `plot_panels` and
-  `add_idents` are no longer needed.
-- **specutils**: import only when `norm_version = 'specutils_continuum'`
-  is used. In specutils 2, `Spectrum1D` is renamed to `Spectrum` (columba
-  currently has 1.19), so support both names.
-- **Regression test**: a small test with a reference spectrum (e.g. OST179,
-  Deneb), which checks the detected ions and the number of marked lines.
+- **Regression test**: a small test with reference spectra (e.g. OST 179,
+  Deneb, Alkaid), which checks the detected ions and the number of marked
+  lines. A test harness exists outside the repository so far.
 
 ## Plot layout
 

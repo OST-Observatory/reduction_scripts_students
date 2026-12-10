@@ -27,7 +27,7 @@ radial_velocity: float = 0.
 #   Example: ["HI", "FeI", ...]
 ions: list[str] = []
 
-#   Add lines that ar not in the line file
+#   Add lines that are not in the line file
 #   Format: {"Element descriptor": [[wavelength, alignment parameter]]}
 #           alignment parameter possibilities: "center", "left", "right"
 manual_lines: dict[str, list[list[float | str]]] = {"Example Element": [[0., "center"]]}
@@ -52,22 +52,12 @@ ion_detection_threshold: float = 5.
 individual_orders: bool = False
 
 ###
-#   Panel plot version
-#   Possibilities: `old` or `default`
+#   Panel plots
 #
-panel_version: str = 'default'
-# panel_version: str = 'old'
-
-#   Wavelength range (in Angstrom) for the panels in the plots
-#   (panel_version=old)
-panel_wave_range: float = 500.
-
 #   Number of panels on each page/plot
-#   (panel_version=default)
 n_panels_per_page: int = 5
 
 #   Number of panels into which the spectrum should be split
-#   (panel_version=default)
 n_panels: int = 20
 
 ###
@@ -109,6 +99,8 @@ median_window: int = 61
 
 #   Number of wavelength bins that should be removed from the beginning
 #   of the orders to improve flux normalization between the orders
+#   (individual_orders = True). The first order usually needs a larger value.
+trim_value_start_first_order: int = 600
 trim_value_start_order: int = 0
 # trim_value_start_order: int = 400
 
@@ -116,15 +108,9 @@ trim_value_start_order: int = 0
 ###
 #   Line identifications
 #
-#   File containing line identifications
-# line_file: str = ""
-# line_file: str = "absorption_lines.dat"
+#   File containing the line data (tab separated, columns: element,
+#   wave_A, loggf, lower_state_eV)
 line_file: str = "/home/pollux/projects/reduction_scripts_students/n1_baches/atomic_lines.tsv"
-
-###
-#   Apply barycentric correction?
-#
-correct_bary: bool = False
 
 ###
 #   Debug options
@@ -136,61 +122,14 @@ debug_plot: bool = False
 
 
 ############################################################################
-#                           Version history                                #
-############################################################################
-
-# v2.2 10.12.2026
-#  - line identification: ions are only marked if their lines are found in
-#    the spectrum (option `ion_detection_threshold`), blends are labeled
-#    with all contributing ions, suggestions for further ions
-#  - lines from the line file are selected within the spectral range
-#  - `manual_lines` are added to the identified lines of the same ion
-#  - normalization: continuum from a percentile filter (robust against
-#    spikes), optional exclusion of the Balmer wings (`balmer_wing_width`)
-#  - barycentric correction: bug fixes, mid-exposure time, value is shown
-#    in the plots
-#  - multipage PDFs with correct page order without PyPDF2
-
-# v2.1 19.01.2023
-#  - new panel version (Fabian)
-#  - improved normalization (Fabian)
-#  - improved spectral line markers (Fabian)
-#  - Bug fix in reading individual orders
-
-# v2.0 08.11.2022
-#  - complete rewrite
-
-# v1.3 08.11.2020
-#  - added option to set maximum plot height for the subplots
-
-# v1.2 30.07.2019
-#  - fixed scaling if the flux is negative
-#  - improved scaling of the multiplets
-#  - improved overall scaling
-#  - continuum determination: improved treatment of the boundary values
-
-# v1.1 18.12.2018
-#  - Bugfix with ident plot line numbers
-#  - switched from PdfPages to pdfunite
-#  - individual orders are no also individual files
-#  - enhanced output
-#  - shifted normalize option out of user input
-
-# v1.0 python3
-
-
-############################################################################
 #                               Libraries                                  #
 ############################################################################
 
 import os
-import copy
 import itertools
-
-
-from scipy import interpolate, optimize
-
 import math
+
+from scipy import optimize
 
 import numpy as np
 
@@ -201,8 +140,6 @@ import matplotlib.pyplot as plt
 from astropy.io import fits
 from astropy.modeling import models, fitting
 from astropy.stats import sigma_clip, mad_std
-from astropy.coordinates import SkyCoord, EarthLocation
-from astropy.time import Time
 import astropy.units as u
 
 from scipy.ndimage import (
@@ -214,11 +151,6 @@ from scipy.ndimage import (
 from scipy.constants import c
 
 from matplotlib.backends.backend_pdf import PdfPages
-
-from specutils import Spectrum1D
-from specutils.fitting import fit_generic_continuum
-from specutils.spectra import SpectralRegion
-
 
 
 ############################################################################
@@ -261,66 +193,6 @@ def consecutive(data, step_size=1):
             Step size between the consecutive elements
     """
     return np.split(data, np.where(np.diff(data) != step_size)[0] + 1)
-
-
-def bary_correction(fits_file):
-    """
-        Calculate barycentric velocity correction
-
-        Parameters
-        ----------
-        fits_file           : `string`
-            Name of the file to read
-
-        Returns
-        -------
-        bvc                 : `float`
-            Barycentric velocity correction in km/s
-
-        Raises
-        ------
-        KeyError
-            If the header lacks the coordinates (``OBJCTRA``, ``OBJCTDEC``)
-            or the time of the observation (``JD``, ``DATE-OBS``)
-    """
-    #   Get Header
-    with fits.open(fits_file) as hdu_list:
-        header = hdu_list[0].header
-
-    #   Time of the middle of the exposure (JD and DATE-OBS give the start)
-    if 'JD' in header:
-        observation_time = Time(header['JD'], format='jd', scale='utc')
-    else:
-        observation_time = Time(header['DATE-OBS'], format='fits', scale='utc')
-    observation_time += header.get('EXPTIME', 0.) / 2. * u.s
-
-    ra = header['OBJCTRA']
-    dec = header['OBJCTDEC']
-    observatory_latitude = header.get('SITELAT', 52.4)
-    observatory_longitude = header.get('SITELONG', 12.96)
-    observatory_height_above_msl = header.get('SITEHIGH', 40.)
-
-    #   Define Location
-    observation_site = EarthLocation(
-        lat=observatory_latitude,
-        lon=observatory_longitude,
-        height=observatory_height_above_msl,
-    )
-
-    #   Calculate barycentric velocity correction with the help of a
-    #   SkyCoord object
-    observation_coordinates = SkyCoord(
-        ra=ra,
-        dec=dec,
-        unit=(u.hourangle, u.deg),
-        frame='icrs',
-        obstime=observation_time,
-        location=observation_site
-    )
-
-    bvc_value = observation_coordinates.radial_velocity_correction(kind='barycentric').to(u.km / u.s).value
-
-    return bvc_value
 
 
 def correct_for_radial_velocity(wave_length, flux, radial_velocity, name_obj,
@@ -375,7 +247,7 @@ def correct_for_radial_velocity(wave_length, flux, radial_velocity, name_obj,
         zorder=5,
         color="navy",
     )
-    plt.title(f"Vicinity of the sodium 5589 duplett for star {name_obj}")
+    plt.title(f"Vicinity of the sodium D doublet for star {name_obj}")
     plt.axvline(5889.95, color="grey", linestyle="--", zorder=3)
     plt.axvline(5895.92, color="grey", linestyle="--", zorder=3)
     plt.tight_layout()
@@ -425,6 +297,34 @@ def evaluate_flux_difference(scaling_factor, flux_1, flux_2):
     return 1. / good_points
 
 
+def make_spectrum(wave_length, flux):
+    """
+        Create a specutils spectrum object
+
+        specutils is only needed for ``norm_version = 'specutils_continuum'``
+        and is therefore imported here. In specutils 2, ``Spectrum1D`` was
+        renamed to ``Spectrum``.
+
+        Parameters
+        ----------
+        wave_length         : `astropy.units.Quantity`
+            Wavelength data
+
+        flux                : `astropy.units.Quantity`
+            Flux data
+
+        Returns
+        -------
+                            : `specutils.Spectrum` or `specutils.Spectrum`
+            Spectrum object
+    """
+    try:
+        from specutils import Spectrum
+    except ImportError:
+        from specutils import Spectrum1D as Spectrum
+    return Spectrum(spectral_axis=wave_length, flux=flux)
+
+
 def normalize_spectrum_interval(wave_length, flux, median_window,
                                 normalization_order):
     """
@@ -454,51 +354,38 @@ def normalize_spectrum_interval(wave_length, flux, median_window,
         flux                : `numpy.ndarray`
             Array with normalized  flux data
     """
-    #   Create Spectrum1D objects
-    spectrum_1d = Spectrum1D(spectral_axis=wave_length, flux=flux)
+    #   Create spectrum object
+    spectrum_1d = make_spectrum(wave_length, flux)
 
     #   Normalize the merged spectrum
-    spectrum_1d, std = normalize_spectrum(spectrum_1d, normalization_order=normalization_order)
+    spectrum_1d, std = normalize_spectrum(
+        spectrum_1d,
+        median_window=median_window,
+        normalization_order=normalization_order,
+    )
+    if std <= 0.05:
+        return spectrum_1d.spectral_axis, spectrum_1d.flux
 
-    #   Split spectrum in segments, if standard deviation is too high
-    if std > 0.05:
-        n_segments = 10
-        n_wavelength_points = len(wave_length)
-        step_size = int(n_wavelength_points / n_segments)
-        segments = []
-
-        #   Loop over segments
-        i_old = 0
-        for i in range(step_size, step_size * n_segments, step_size):
-            #   Cut segments and add overlay range to the
-            #   segments, so that the normalization afterburner
-            #   can take effect
-            overlap = int(step_size * 0.15)
-            if i == step_size:
-                flux_segment = flux[i_old:i + overlap]
-                wave_length_segment = wave_length[i_old:i + overlap]
-            elif i == n_segments - 1:
-                flux_segment = flux[i_old - overlap:]
-                wave_length_segment = wave_length[i_old - overlap:]
-            else:
-                flux_segment = flux[i_old - overlap:i + overlap]
-                wave_length_segment = wave_length[i_old - overlap:i + overlap]
-            i_old = i
-
-            #   Create Spectrum1D objects for the segments
-            segments.append(Spectrum1D(
-                spectral_axis=wave_length_segment,
-                flux=flux_segment,
-            ))
-
-        #   Normalize & merge spectra
-        wave_length, flux = normalize_and_merge_spectra(
-            segments,
-            median_window=median_window,
-            normalization_order=normalization_order,
+    #   Standard deviation too high: normalize overlapping segments
+    #   separately (the overlap allows the normalization afterburner to
+    #   take effect) and merge them
+    n_segments = 10
+    n_points = len(wave_length)
+    boundaries = np.linspace(0, n_points, n_segments + 1).astype(int)
+    overlap = int(n_points / n_segments * 0.15)
+    segments = []
+    for segment_start, segment_end in zip(boundaries[:-1], boundaries[1:]):
+        first = max(segment_start - overlap, 0)
+        last = min(segment_end + overlap, n_points)
+        segments.append(
+            make_spectrum(wave_length[first:last], flux[first:last])
         )
 
-    return wave_length, flux
+    return normalize_and_merge_spectra(
+        segments,
+        median_window=median_window,
+        normalization_order=normalization_order,
+    )
 
 
 def normalize_spectrum(spectrum_1d, median_window=61, normalization_order=9):
@@ -507,7 +394,7 @@ def normalize_spectrum(spectrum_1d, median_window=61, normalization_order=9):
 
         Parameters
         ----------
-        spectrum_1d             : `specutils.Spectrum1D`
+        spectrum_1d             : `specutils.Spectrum`
             Spectrum to normalize
 
         median_window           : `int`, optional
@@ -520,9 +407,12 @@ def normalize_spectrum(spectrum_1d, median_window=61, normalization_order=9):
 
         Returns
         -------
-        normalized_spectrum_1d  : `specutils.Spectrum1D`
+        normalized_spectrum_1d  : `specutils.Spectrum`
             Normalized spectrum
     """
+    from specutils import SpectralRegion
+    from specutils.fitting import fit_generic_continuum
+
     #   Regions that should not be used for continuum estimation,
     #   such as broad atmospheric absorption bands
     excluded_regions = [
@@ -569,9 +459,9 @@ def normalize_spectrum(spectrum_1d, median_window=61, normalization_order=9):
     mask = np.invert(clipped_flux.recordmask)
 
     #   Make new spectrum
-    masked_spectrum_1d = Spectrum1D(
-        spectral_axis=spectrum_1d.spectral_axis[mask],
-        flux=spectrum_1d.flux[mask],
+    masked_spectrum_1d = make_spectrum(
+        spectrum_1d.spectral_axis[mask],
+        spectrum_1d.flux[mask],
     )
 
     # Determine new continuum
@@ -595,7 +485,7 @@ def normalize_and_merge_spectra(spectra_list, median_window=61, normalization_or
 
         Parameters
         ----------
-        spectra_list        : `list` of `specutils.Spectrum1D`
+        spectra_list        : `list` of `specutils.Spectrum`
             Spectra to normalize and merge
 
         median_window       : `int`, optional
@@ -608,7 +498,7 @@ def normalize_and_merge_spectra(spectra_list, median_window=61, normalization_or
 
         Returns
         -------
-                            : `list` of `specutils.Spectrum1D`
+                            : `list` of `specutils.Spectrum`
             Normalized and merged spectrum
     """
     #   Normalize spectra
@@ -626,13 +516,105 @@ def normalize_and_merge_spectra(spectra_list, median_window=61, normalization_or
     return merge_normalized_spectra(normalized_spectra_list)
 
 
+def common_wavelength_grid(wave_length_list):
+    """
+        Uniform wavelength grid that covers all spectra/orders
+
+        The step size is the smallest median step size of the spectra, so
+        that the resolution is not degraded.
+
+        Parameters
+        ----------
+        wave_length_list    : `list` of `astropy.units.Quantity`
+            Wavelength data of the spectra
+
+        Returns
+        -------
+                            : `astropy.units.Quantity`
+            Common wavelength grid
+    """
+    unit = wave_length_list[0].unit
+    values = [
+        np.sort(wave_length.to_value(unit)) for wave_length in wave_length_list
+        if len(wave_length) > 1
+    ]
+    step = min(np.median(np.diff(wave_length)) for wave_length in values)
+    start = min(wave_length[0] for wave_length in values)
+    end = max(wave_length[-1] for wave_length in values)
+    n_points = int(np.floor((end - start) / step + 1e-6)) + 1
+    return (start + step * np.arange(n_points)) * unit
+
+
+def resample(wave_length, flux, new_wave_length):
+    """
+        Interpolate a spectrum linearly onto a new wavelength grid. Outside
+        the wavelength range of the spectrum, the flux is NaN.
+
+        Linear interpolation is used, since cubic interpolation overshoots
+        at spikes and at the edges of the orders.
+
+        Parameters
+        ----------
+        wave_length         : `astropy.units.Quantity`
+            Wavelength data
+
+        flux                : `astropy.units.Quantity` or `numpy.ndarray`
+            Flux data
+
+        new_wave_length     : `astropy.units.Quantity`
+            New wavelength grid
+
+        Returns
+        -------
+                            : `numpy.ndarray`
+            Flux on the new wavelength grid (without unit)
+    """
+    unit = new_wave_length.unit
+    wave_length = wave_length.to_value(unit)
+    flux = np.asarray(getattr(flux, 'value', flux), dtype=float)
+    wave_length, indices = np.unique(wave_length, return_index=True)
+    return np.interp(
+        new_wave_length.value,
+        wave_length,
+        flux[indices],
+        left=np.nan,
+        right=np.nan,
+    )
+
+
+def median_of_covered_points(wave_length, flux_list):
+    """
+        Median of several spectra on the same wavelength grid. Wavelength
+        points without data in any of the spectra are removed.
+
+        Parameters
+        ----------
+        wave_length         : `astropy.units.Quantity`
+            Common wavelength grid
+
+        flux_list           : `list` of `numpy.ndarray`
+            Flux of the spectra on the common grid (NaN outside the spectra)
+
+        Returns
+        -------
+        wave_length         : `astropy.units.Quantity`
+            Wavelength points covered by at least one spectrum
+
+        median_flux         : `numpy.ndarray`
+            Median flux at these points
+    """
+    flux_array = np.array(flux_list, dtype=float)
+    covered = np.any(np.isfinite(flux_array), axis=0)
+    return wave_length[covered], np.nanmedian(flux_array[:, covered], axis=0)
+
+
 def merge_normalized_spectra(spectra_list):
     """
         Merge normalized spectra
 
         Parameters
         ----------
-        spectra_list            : `list` of `specutils.Spectrum1D`
+        spectra_list            : `list` of `specutils.Spectrum`
             List with normalized spectra
 
         Returns
@@ -652,36 +634,26 @@ def merge_normalized_spectra(spectra_list):
         flux.append(spec.flux)
 
     #   Build common wave length scale
-    resampled_wavelength = np.sort(np.concatenate(wave_length))
-
-    #   Prepare list for flux
-    resampled_flux = []
+    resampled_wavelength = common_wavelength_grid(wave_length)
 
     #   Get flux unit
     flux_unit = flux[0].unit
 
-    #   Loop over all spectra
-    for i, wave_length_element in enumerate(wave_length):
-        #   Remove wavelength duplicates from the input arrays
-        _, indices = np.unique(wave_length_element, return_index=True)
-        wave_length_element = wave_length_element[indices]
-        flux[i] = flux[i][indices]
-
-        #   Interpolate flux on new wavelength grid
-        interpolation_object = interpolate.interp1d(
-            wave_length_element,
-            flux[i],
-            kind='cubic',
-            bounds_error=False,
-        )
-        resampled_flux.append(interpolation_object(resampled_wavelength))
+    #   Interpolate flux on new wavelength grid
+    resampled_flux = [
+        resample(wave_length_element, flux_element, resampled_wavelength)
+        for wave_length_element, flux_element in zip(wave_length, flux)
+    ]
 
     #   Normalization afterburner
     #   -> attempts to improve normalization in the overlap regions
     resampled_flux = normalization_afterburner(resampled_flux)
 
-    #   Merge flux
-    median_merged_flux = np.nanmedian(resampled_flux, axis=0)
+    #   Merge flux (only where at least one spectrum has data)
+    resampled_wavelength, median_merged_flux = median_of_covered_points(
+        resampled_wavelength,
+        resampled_flux,
+    )
 
     return resampled_wavelength, median_merged_flux * flux_unit
 
@@ -975,7 +947,7 @@ def match_two_spectra(flux_1, flux_2, initial_normalization_factor):
 
 
 def merge_spectra(wave_length, flux, trim_value_start_order=400,
-                  debug_plot=False):
+                  trim_value_start_first_order=600, debug_plot=False):
     """
         Resample spectra on a common wavelength scale and merge those
 
@@ -993,6 +965,11 @@ def merge_spectra(wave_length, flux, trim_value_start_order=400,
             of the orders.
             Default is ``400``.
 
+        trim_value_start_first_order    : `integer`, optional
+            The number of wavelength bins that should be removed from the start
+            of the first order.
+            Default is ``600``.
+
         debug_plot              : `boolean`, optional
             If ``True`` the intersection range will be marked on the
             debug plot
@@ -1007,7 +984,7 @@ def merge_spectra(wave_length, flux, trim_value_start_order=400,
             The resampled and merged flux
     """
     #   Build common wavelength scale
-    resampled_wavelength = np.unique(np.sort(np.concatenate(wave_length)))
+    resampled_wavelength = common_wavelength_grid(wave_length)
 
     #   Prepare list for flux
     resampled_flux = []
@@ -1029,21 +1006,14 @@ def merge_spectra(wave_length, flux, trim_value_start_order=400,
         #   Trim start of the spectral ranges to improve normalization
         #   This proves to be useful in some cases and does not do harm in
         #   the other.
-        if i == 0:
-            wave_cleaned = wave_cleaned[600:]
-            flux_cleaned = flux_cleaned[600:]
-        if i > 0:
-            wave_cleaned = wave_cleaned[trim_value_start_order:]
-            flux_cleaned = flux_cleaned[trim_value_start_order:]
+        trim = trim_value_start_first_order if i == 0 else trim_value_start_order
+        wave_cleaned = wave_cleaned[trim:]
+        flux_cleaned = flux_cleaned[trim:]
 
         #   Interpolate flux on common wavelength scale
-        interpolation_object = interpolate.interp1d(
-            wave_cleaned,
-            flux_cleaned,
-            kind='cubic',
-            bounds_error=False,
+        resampled_flux.append(
+            resample(wave_cleaned, flux_cleaned, resampled_wavelength)
         )
-        resampled_flux.append(interpolation_object(resampled_wavelength))
 
         if i > 0:
             print(f"   Adjust flux of order {i} to {i + 1}\r", end="")
@@ -1073,13 +1043,14 @@ def merge_spectra(wave_length, flux, trim_value_start_order=400,
             )
     print("                                                        \r", end="")
 
-    #   Merge flux and remove residuals NANS
+    #   Merge flux (only where at least one order has data)
     print(f"{Bcolors.BOLD}   Merge orders... {Bcolors.ENDC}")
-    median_merged_flux = np.nanmedian(resampled_flux, axis=0)
-    index_nan_flux = np.argwhere(np.isnan(median_merged_flux))
+    resampled_wavelength, median_merged_flux = median_of_covered_points(
+        resampled_wavelength,
+        resampled_flux,
+    )
 
-    return (np.delete(resampled_wavelength, index_nan_flux),
-            np.delete(median_merged_flux, index_nan_flux) * flux_unit)
+    return resampled_wavelength, median_merged_flux * flux_unit
 
 
 def normalize_spectrum_fabian(wave_length, flux, object_name="",
@@ -1231,10 +1202,10 @@ def read_baches(file_name):
         flux_list           : `list of `numpy.ndarray`
             List with the flux data of the individual orders
     """
-    file = fits.open(file_name)
-    file_data = file[0].data
+    with fits.open(file_name) as hdu_list:
+        file_data = np.array(hdu_list[0].data, dtype=float)
+        file_header = hdu_list[0].header.copy()
 
-    file_header = file[0].header
     history = file_header['HISTORY']
     # ref_pixel        = FileHeader['CRPIX1']
     # coord_ref_pixel  = FileHeader['CRVAL1']
@@ -1292,10 +1263,10 @@ def read_baches_merged(file_name):
         flux_merged         : `numpy.ndarray`
             Flux data of the spectrum merged by MIDAS
     """
-    file_merged = fits.open(file_name)
-    file_data_merged = file_merged[0].data
+    with fits.open(file_name) as hdu_list:
+        file_data_merged = np.array(hdu_list[0].data, dtype=float)
+        file_header_merged = hdu_list[0].header.copy()
 
-    file_header_merged = file_merged[0].header
     # ref_pixel_merged       = FileHeader_merged['CRPIX1']
     reference_pixel_merged = file_header_merged['CRVAL1']
     wave_per_pixel_merged = file_header_merged['CDELT1']
@@ -1322,7 +1293,8 @@ def read_baches_merged(file_name):
 
 def check_file_name(file_name):
     """
-        Check that the file has the correct ending
+        Check that the file exists. If not, the other spelling of the file
+        extension (``.fit``/``.FIT``) is tried.
 
         Parameters
         ----------
@@ -1332,247 +1304,28 @@ def check_file_name(file_name):
         Returns
         -------
         file_name            : `string`
-            Modified path to the file
+            Path to the existing file
+
+        Raises
+        ------
+        SystemExit
+            If neither spelling of the file name exists
     """
-    if os.path.isfile(file_name) is False:
-        if file_name.find(".fit") > 0:
-            file_name = file_name.replace(".fit", ".FIT")
-            print(f"change .fit to .FIT in {file_name}")
-        elif ".FIT" in file_name:
-            file_name = file_name.replace(".FIT", ".fit")
-            print(f"change .FIT to .fit in {file_name}")
-        else:
-            print(
-                f"{Bcolors.FAIL}!!!!! Check the right spelling of the file "
-                f"extension and the filepath !!!!!{Bcolors.ENDC}"
-            )
+    if os.path.isfile(file_name):
+        return file_name
 
-    return file_name
+    root, extension = os.path.splitext(file_name)
+    alternatives = {".fit": ".FIT", ".FIT": ".fit"}
+    if extension in alternatives:
+        alternative_name = root + alternatives[extension]
+        if os.path.isfile(alternative_name):
+            print(f"      Use {alternative_name} instead of {file_name}")
+            return alternative_name
 
-
-def add_idents(wave_length, flux, line_file, min_flux=None, max_flux=None):
-    """
-        Add idents to the plot
-
-        Parameters
-        ----------
-        wave_length      : `numpy.ndarray`
-            Wavelength array
-
-        flux             : `numpy.ndarray`
-            Flux array
-
-        line_file        : `string`
-            Name of the ident file
-
-        min_flux         : `float`, optional
-            Minimum plot range on the Y axis
-            Default is ``None``.
-
-        max_flux         : `float`, optional
-            Maximum plot range on the Y axis
-            Default is ``None``.
-    """
-    #   Defining plot range
-    if min_flux is None:
-        min_flux = min(flux)
-        min_flux = max(0, min_flux)
-    if max_flux is None:
-        max_flux = max(flux)
-
-    flux_offset = (max_flux - min_flux) * 0.01
-    # x_offset = (max(wave_length) - min(wave_length)) * 0.01
-
-    plot_minimum_y = min_flux - flux_offset
-    plot_maximum_y = max_flux + flux_offset
-
-    #   Setting plot positions for ident lines
-    plot_height = plot_maximum_y - plot_minimum_y
-    plot_middle_y = (plot_minimum_y + plot_maximum_y) / 2.0
-    plot_upper_y = plot_minimum_y + 0.90 * plot_height
-    plot_lower_y = plot_minimum_y + 0.10 * plot_height
-    plot_upper_y_cut_1 = plot_minimum_y + 0.80 * plot_height
-    plot_lower_y_cut_1 = plot_minimum_y + 0.20 * plot_height
-    plot_upper_y_cut_2 = plot_minimum_y + 0.78 * plot_height
-    plot_lower_y_cut_2 = plot_minimum_y + 0.22 * plot_height
-
-    #   Interpolate on data to find point for ident
-    flux_interpolation_fit = interpolate.interp1d(wave_length, flux)
-
-    #   Open ident file
-    try:
-        lines = open(line_file, "r")
-    except RuntimeError as e:
-        print(
-            f"{Bcolors.FAIL}   Line file not found. Check variable "
-            f"'lineFile'. Specified was {line_file}. {Bcolors.ENDC}"
-        )
-        raise e
-
-    #   Plot idents to figure
-    for line in lines:
-        line_list = line.split()
-
-        if len(line_list) == 1:
-            print(
-                f"{Bcolors.WARNING}   [WARNING] Broken identification found "
-                f"as '{line}', must consist of [wavelength(s) + name]. I will "
-                f"skip this one.{Bcolors.ENDC}"
-            )
-            continue
-        try:
-            float(line_list[0])
-        except ValueError:
-            print(
-                f"{Bcolors.WARNING}   [WARNING] Broken identification found "
-                f"as '{line}', first entry not a number. I will skip this "
-                f"one.{Bcolors.ENDC}"
-            )
-            continue
-
-        #   Single ident
-        if len(line_list) == 2:
-            ident_line = line_list
-
-            #   Only plot if in range
-            if min(wave_length) <= float(ident_line[0]) <= max(wave_length):
-                #   Plot ident point in upper or lower half of figure
-                if flux_interpolation_fit(ident_line[0]) >= plot_middle_y:
-                    plt.plot(
-                        [float(ident_line[0]), float(ident_line[0])],
-                        [
-                            flux_interpolation_fit(float(ident_line[0])),
-                            plot_lower_y_cut_2
-                        ],
-                        color='r',
-                        linestyle='-',
-                    )
-                    plt.text(
-                        float(ident_line[0]),
-                        plot_lower_y_cut_2,
-                        ' ' + ident_line[1] + ' ',
-                        rotation=90,
-                        ha='center',
-                        va='top',
-                        fontdict=font,
-                    )
-                else:
-                    plt.plot(
-                        [float(ident_line[0]), float(ident_line[0])],
-                        [
-                            plot_upper_y_cut_2,
-                            flux_interpolation_fit(float(ident_line[0]))
-                        ],
-                        color='r',
-                        linestyle='-',
-                    )
-                    plt.text(
-                        float(ident_line[0]),
-                        plot_upper_y_cut_2,
-                        ' ' + ident_line[1] + ' ',
-                        rotation=90,
-                        ha='center',
-                        va='bottom',
-                        fontdict=font,
-                    )
-
-        #   Multi ident
-        if len(line_list) > 2:
-            wave_length_line_elements = []
-            flux_line_elements = []
-            for wave_length_line_element in line_list[:-1]:
-                wave_length_line_elements.append(
-                    float(wave_length_line_element)
-                )
-            wave_length_line_center = (sum(wave_length_line_elements) /
-                                       float(len(wave_length_line_elements))
-                                       )
-            ident_name = str(line_list[-1:])
-            if (max(wave_length_line_elements) <= max(wave_length) and
-                    min(wave_length_line_elements) >= min(wave_length)):
-                for wave_length_line_element in line_list[:-1]:
-                    flux_line_elements.append(
-                        flux_interpolation_fit(float(wave_length_line_element))
-                    )
-                flux_center = (sum(flux_line_elements) /
-                               float(len(wave_length_line_elements))
-                               )
-
-                if flux_center <= plot_middle_y:
-                    plt.plot(
-                        [wave_length_line_center, wave_length_line_center],
-                        [plot_upper_y, plot_upper_y_cut_1],
-                        color='r',
-                        linestyle='-',
-                        linewidth=1.5,
-                    )
-                    plt.text(
-                        wave_length_line_center,
-                        plot_upper_y,
-                        ' ' + ident_name[2:-2] + ' ',
-                        rotation=90,
-                        ha='center',
-                        va='bottom',
-                        fontdict=font,
-                    )
-                    for element in wave_length_line_elements:
-                        plt.plot(
-                            [element, element],
-                            [
-                                flux_interpolation_fit(element), 
-                                plot_upper_y_cut_2
-                            ],
-                            color='r',
-                            linestyle='-',
-                            linewidth=1.0,
-                        )
-                        plt.plot(
-                            [wave_length_line_center, element],
-                            [plot_upper_y_cut_1, plot_upper_y_cut_2],
-                            color='r',
-                            linestyle='-',
-                            linewidth=1.0,
-                        )
-
-                if flux_center > plot_middle_y:
-                    plt.plot(
-                        [
-                            wave_length_line_center, 
-                            wave_length_line_center
-                        ],
-                        [plot_lower_y, plot_lower_y_cut_1],
-                        color='r',
-                        linestyle='-',
-                        linewidth=1.5,
-                    )
-                    plt.text(
-                        wave_length_line_center,
-                        plot_lower_y,
-                        ' ' + ident_name[2:-2] + ' ',
-                        rotation=90,
-                        ha='center',
-                        va='top',
-                        fontdict=font,
-                    )
-                    for element in wave_length_line_elements:
-                        plt.plot(
-                            [element, element],
-                            [
-                                flux_interpolation_fit(element), 
-                                plot_lower_y_cut_2
-                            ],
-                            color='r',
-                            linestyle='-',
-                            linewidth=1.0,
-                        )
-                        plt.plot(
-                            [wave_length_line_center, element],
-                            [plot_lower_y_cut_1, plot_lower_y_cut_2],
-                            color='r',
-                            linestyle='-',
-                            linewidth=1.0,
-                        )
-    lines.close()
+    raise SystemExit(
+        f"{Bcolors.FAIL}File {file_name} not found. Check the file name and "
+        f"the path in the configuration section.{Bcolors.ENDC}"
+    )
 
 
 def add_idents_fabian(lines_dict, x_plotting_limits, current_subplot):
@@ -1824,6 +1577,11 @@ MIN_SEPARATION_ION_TEST = 1.5
 #   reach to count as found in the spectrum
 LINE_DETECTION_SIGMA = 2.
 
+#   Maximum contribution of a single line (in units of the local scatter) to
+#   the significance of an ion. A single artifact (cosmic ray, bad pixel)
+#   close to a line can then not make an ion significant on its own.
+MAX_LINE_SIGNIFICANCE = 5.
+
 #   Fraction of the observed line depth that a line must be expected to
 #   explain to be marked. Prevents that a weak line of a present ion is
 #   assigned to a deep feature caused by something else.
@@ -1861,8 +1619,8 @@ LABEL_WINDOW = 4.
 #   least ``ion_detection_threshold``, but never below
 #   ``MIN_SIGNIFICANCE_SUGGESTION``: about 55 species are tested without
 #   any prior knowledge, and tests with shifted line lists gave about
-#   10-17 false suggestions per spectrum at 2 sigma, 2-6 at 3 sigma, up to
-#   2 at 4 sigma and practically none at 5 sigma. Only species commonly
+#   9-17 false suggestions per spectrum at 2 sigma, 1-3 at 3 sigma, up to
+#   1 at 4 sigma and at most 0.5 at 5 sigma. Only species commonly
 #   seen in optical stellar spectra are tested; with hundreds of exotic
 #   species, some would match strong lines of other ions by chance.
 MIN_SIGNIFICANCE_SUGGESTION = 5.
@@ -1905,6 +1663,14 @@ def line_depth_spectrum(wave_length, flux, smoothing_width,
             Depth (0 = continuum, 1 = zero flux) for each wavelength
     """
     step = np.median(np.diff(wave_length))
+
+    #   Replace physically impossible values (flux <= 0, e.g. from bad
+    #   pixels or cosmic ray residuals) by interpolation, since they would
+    #   otherwise appear as very deep lines
+    bad = ~(flux > 0.)
+    if np.any(bad) and np.sum(~bad) > 1:
+        flux = flux.copy()
+        flux[bad] = np.interp(wave_length[bad], wave_length[~bad], flux[~bad])
 
     #   Local continuum: upper envelope of the spectrum
     n_continuum = max(int(continuum_window / step), 3)
@@ -2036,6 +1802,8 @@ def ion_evidence(ion_lines, wave_length, depths, claimed_wave_lengths):
         seen, the significance is computed for the strongest 3, 4, ...,
         ``N_LINES_ION_TEST`` lines. Both smoothing widths are tried as well
         (``SMOOTHING_WIDTHS``). The most significant combination is kept.
+        The contribution of a single line is limited to
+        ``MAX_LINE_SIGNIFICANCE``.
         Features explained by other ions (``claimed_wave_lengths``)
         are skipped, so that blends do not count as evidence.
 
@@ -2094,8 +1862,10 @@ def ion_evidence(ion_lines, wave_length, depths, claimed_wave_lengths):
         )
         valid = np.isfinite(excess) & np.isfinite(scatter)
         selected = independent_lines(line_wave_lengths[valid], N_LINES_ION_TEST)
-        excess = excess[valid][selected]
         scatter = scatter[valid][selected]
+        excess = np.minimum(
+            excess[valid][selected], MAX_LINE_SIGNIFICANCE * scatter,
+        )
         if len(excess) < 3:
             continue
 
@@ -2656,117 +2426,10 @@ def merge_line_dicts(automatic_lines, manual_lines):
     return merged_lines
 
 
-def plot_panels(wave_length_merged, flux_merged, object_name, normalize,
-                line_file, panel_wave_length_range, merge_type=''):
-    """
-        Plot merged data in individual panels and create PDFs
-
-        Parameters
-        ----------
-        wave_length_merged             : `numpy.ndarray`
-            Wavelength data
-
-        flux_merged             : `numpy.ndarray`
-            Flux data
-
-        object_name                : `string`
-            Name of the object
-
-        normalize               : `boolean`
-            If `True`, it is assumed that the flux is normalized.
-
-        line_file               : `string`
-            Path to the file with the line identifications
-
-        panel_wave_length_range        : `float` or `integer`
-            Wavelength range for the individual panels
-
-        merge_type              : `string`, optional
-            String characterizing the merging procedure. It will be part of
-             the filename.
-            Default is ``''``.
-    """
-    print(
-        f"      Plot individual panels:{Bcolors.OKBLUE} {object_name}"
-        f"{Bcolors.ENDC}"
-    )
-
-    #   All panels go into one multi-page PDF file
-    file_path = f"output/spectrum_panels_{merge_type}-merged_{object_name}.pdf"
-    pdf_file = PdfPages(file_path)
-
-    n_wave_length_steps = len(wave_length_merged)
-    i = 1
-    start_wave_length_range = 0
-    for j in range(0, n_wave_length_steps):
-        if (wave_length_merged[j] >= wave_length_merged[0] + panel_wave_length_range * i
-                or j + 1 == n_wave_length_steps):
-
-            #   Set wave and flux range
-            wave_length_range = wave_length_merged[start_wave_length_range:j]
-            flux_range = flux_merged[start_wave_length_range:j]
-
-            #   Define figure and set labels etc.
-            plt.figure(figsize=(12, 6))
-            plt.suptitle(
-                f"{object_name.replace('_', ' ')} ({int(wave_length_range[0])}"
-                fr" - {int(wave_length_range[-1])}$\,\AA$, orders merged by {merge_type})"
-            )
-            plt.xlabel(r'Wavelength $\lambda\,[\AA]$')
-            if normalize:
-                plt.ylabel('Normalized flux')
-
-                #   Set plot range
-                min_flux = np.max([np.min(flux_range) * 0.94, 0])
-                max_flux = np.min([np.max(flux_range) * 1.06, 2])
-                plt.ylim([min_flux, max_flux])
-            else:
-                plt.ylabel('Relative flux')
-                min_flux = np.max([np.min(flux_range) * 0.94, 0])
-                max_flux = np.max(flux_range) * 1.06
-                plt.ylim([min_flux, max_flux])
-
-            plt.tick_params(top=True, right=True, which='both', direction='in')
-            plt.minorticks_on()
-
-            #   Plot idents
-            add_idents(
-                wave_length_range, 
-                flux_range, 
-                line_file, 
-                min_flux, 
-                max_flux,
-            )
-
-            #   Plot spectrum
-            plt.step(wave_length_range, flux_range, 'b-', linewidth=0.5)
-
-            #   Save panel as page of the PDF file
-            pdf_file.savefig(bbox_inches='tight')
-            plt.close()
-
-            #   Write data to CSV file
-            print(
-                f'      Write data to{Bcolors.OKBLUE} output/{object_name}_'
-                f'{merge_type}-merged_spectrum_{i}.csv {Bcolors.ENDC}'
-            )
-            np.savetxt(
-                f"output/{object_name}_{merge_type}-merged_spectrum_{i}.csv",
-                np.transpose((wave_length_range, flux_range)),
-                delimiter=",",
-            )
-
-            i += 1
-            start_wave_length_range = copy.deepcopy(j)
-
-    pdf_file.close()
-    print(f"      Create{Bcolors.OKBLUE} {file_path} {Bcolors.ENDC}")
-
-
 def plot_panels_fabian(wave_length, flux, object_name, normalize,
                        lines_to_mark, n_panels=21, merge_type='',
-                       radial_velocity=0., continuum=None,
-                       n_panels_per_page=5, barycentric_correction=None):
+                       continuum=None, n_panels_per_page=5,
+                       velocity_text=""):
     """
         Plot merged data in individual panels and create PDFs
 
@@ -2797,9 +2460,6 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
              the filename.
             Default is ``''``.
 
-        radial_velocity         : `float`, optional
-            Radial velocity
-
         continuum               : `numpy.ndarray`
             Flux data of the continuum
 
@@ -2807,10 +2467,10 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
             Number of panels on each page/plot.
             Default is ``5``.
 
-        barycentric_correction  : `float` or `None`, optional
-            Barycentric velocity correction that was applied in km/s.
-            ``None`` if no correction was applied.
-            Default is ``None``.
+        velocity_text           : `string`, optional
+            Note on the velocity correction shown above the first panel of
+            each page
+            Default is ``""``.
     """
     print(
         f"      Plot individual panels:{Bcolors.OKBLUE} {object_name}"
@@ -2850,36 +2510,36 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
         # plt.tick_params(top=True, right=True, which='both', direction='in')
         # plt.minorticks_on()
 
+        current_axis = axes[axis_index]
+
         #   Plot data
-        axes[axis_index].step(
+        current_axis.step(
             wave_length_element,
             flux_element,
             color='#0066ff',
             zorder=5,
+            label="Measured",
         )
 
-        #   Plot continuum
-        if continuum is not None:
-            axes[axis_index].plot(
+        #   Plot continuum (only meaningful for the not normalized flux)
+        if continuum is not None and not normalize:
+            current_axis.plot(
                 wave_length_element,
                 continuum_element,
                 color='red',
                 zorder=5,
+                label="Continuum",
             )
 
         #   Set ranges
         x_limit = (np.amin(wave_length_element), np.amax(wave_length_element))
-        axes[axis_index].set_xlim(x_limit)
+        current_axis.set_xlim(x_limit)
         if normalize:
-            # min_flux = np.max([np.amin(flux_element) * 0.94, 0])
             min_flux = 0.
             max_flux = np.min([np.amax(flux_element) * 1.06, 2])
-            axes[axis_index].set_ylim([min_flux, max_flux])
-            axes[axis_index].set_ylabel('Normalized flux')
-            axes[axis_index].legend(["Measured"], loc="lower right")
-            axes[axis_index].axline(
-                (x_limit[0], 1.0),
-                xy2=(x_limit[1], 1.0),
+            current_axis.set_ylabel('Normalized flux')
+            current_axis.axhline(
+                1.0,
                 color="darkgrey",
                 linestyle="-",
                 linewidth=0.5,
@@ -2888,15 +2548,25 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
         else:
             min_flux = np.max([np.amin(flux_element) * 0.94, 0])
             max_flux = np.amax(flux_element) * 1.06
-            axes[axis_index].set_ylim([min_flux, max_flux])
-            axes[axis_index].set_ylabel('Relative flux')
-            if continuum is not None:
-                axes[axis_index].legend(
-                    ["Measured", "Continuum"],
-                    loc="lower right"
+            current_axis.set_ylabel('Relative flux')
+        current_axis.set_ylim([min_flux, max_flux])
+
+        #   Shade telluric absorption bands
+        telluric_label = "Telluric bands"
+        for band_start, band_end in TELLURIC_BANDS:
+            if band_start < x_limit[1] and band_end > x_limit[0]:
+                current_axis.axvspan(
+                    max(band_start, x_limit[0]),
+                    min(band_end, x_limit[1]),
+                    color="lightgrey",
+                    alpha=0.5,
+                    linewidth=0,
+                    zorder=0,
+                    label=telluric_label,
                 )
-            else:
-                axes[axis_index].legend(["Measured"], loc="lower right")
+                telluric_label = None
+
+        current_axis.legend(loc="lower right")
 
         #   Set plot title, labels, etc.
         figure.suptitle(
@@ -2908,17 +2578,7 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
 
         axes[n_panels_per_page - 1].set_xlabel(r"$\lambda$ [Å]")
 
-        if ((i - 1) % n_panels_per_page) == 0:
-            velocity_text = (
-                f"Corrected for radial velocity "
-                fr"$v_{{\mathrm{{rad}}}}={round(radial_velocity, 2)}$ km/s"
-            )
-            if barycentric_correction is not None:
-                velocity_text += (
-                    f" and barycentric correction "
-                    fr"$v_{{\mathrm{{bary}}}}={round(barycentric_correction, 2)}$"
-                    f" km/s"
-                )
+        if ((i - 1) % n_panels_per_page) == 0 and velocity_text:
             axes[axis_index].annotate(
                 velocity_text,
                 xy=(axes[axis_index].get_xlim()[0], 1.125),
@@ -2941,25 +2601,217 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
                 figsize=(8.2, 11.6),
             )
 
-            # #   Write data to CSV file
-            # print(
-            # '         Write data to{} output/{}_{}-merged_spectrum'
-            # '_{}.csv {}'.format(
-            # bcolors.OKBLUE,
-            # objectname,
-            # mtype,
-            # i,
-            # bcolors.ENDC,
-            # )
-            # )
-            # np.savetxt(
-            # f"output/{objectname}_{mtype}-merged_spectrum_{i}.csv",
-            # np.transpose((wave_range, flux_range)),
-            # delimiter=",",
-            # )
     plt.close(figure)
     pdf_file.close()
     print(f"      Create{Bcolors.OKBLUE} {file_path} {Bcolors.ENDC}")
+
+
+def normalize_merged_spectrum(wave_length, flux, normalize, norm_version,
+                              object_name, median_window=61, porder=5,
+                              balmer_wing_width=0.):
+    """
+        Normalize a merged spectrum (if requested) and strip the units
+
+        Parameters
+        ----------
+        wave_length         : `astropy.units.Quantity`
+            Wavelength data
+
+        flux                : `astropy.units.Quantity`
+            Flux data
+
+        normalize           : `boolean`
+            If ``False``, the spectrum is returned unchanged (without units).
+
+        norm_version        : `string`
+            ``median_max_window`` or ``specutils_continuum``
+
+        object_name         : `string`
+            Name of the object
+
+        median_window       : `integer`, optional
+            Window in pixel used in median smoothing
+            (``specutils_continuum``)
+            Default is ``61``.
+
+        porder              : `integer`, optional
+            Order of the polynomial used for the continuum
+            (``specutils_continuum``)
+            Default is ``5``.
+
+        balmer_wing_width   : `float`, optional
+            Width [Å] around the hydrogen lines that is excluded from the
+            continuum estimate (``median_max_window``)
+            Default is ``0``.
+
+        Returns
+        -------
+        wave_length         : `numpy.ndarray`
+            Wavelength data
+
+        flux                : `numpy.ndarray`
+            (Normalized) flux data
+
+        continuum           : `numpy.ndarray` or `None`
+            Continuum (``median_max_window`` only)
+    """
+    if not normalize:
+        return wave_length.value, flux.value, None
+
+    if norm_version == 'specutils_continuum':
+        wave_length, flux = normalize_spectrum_interval(
+            wave_length,
+            flux,
+            median_window,
+            porder,
+        )
+        return wave_length.value, flux.value, None
+
+    wave_length = wave_length.value
+    flux, continuum = normalize_spectrum_fabian(
+        wave_length,
+        flux.value,
+        object_name=object_name,
+        **balmer_lines_to_skip(balmer_wing_width),
+    )
+    return wave_length, flux, continuum
+
+
+def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
+                     normalize, velocity_correction, ion_list, line_file,
+                     manual_lines, percentage_line_flux_must_be_below_continuum,
+                     ion_detection_threshold, n_panels, n_panels_per_page,
+                     velocity_text=""):
+    """
+        Correct a merged spectrum for the radial velocity, identify the lines
+        and create the plots
+
+        Parameters
+        ----------
+        wave_length                                     : `numpy.ndarray`
+            Wavelength data
+
+        flux                                            : `numpy.ndarray`
+            Flux data
+
+        continuum                                       : `numpy.ndarray` or `None`
+            Continuum
+
+        merge_type                                      : `string`
+            ``MIDAS`` or ``PYTHON``, part of the file names
+
+        object_name                                     : `string`
+            Name of the object
+
+        normalize                                       : `boolean`
+            If ``True``, it is assumed that the flux is normalized.
+
+        velocity_correction                             : `float`
+            Velocity [km/s] the spectrum is corrected for
+
+        ion_list                                        : `list` of `string`
+            Ions whose lines are to be marked
+
+        line_file                                       : `string`
+            Path to the file with the line data
+
+        manual_lines                                    : `dict`
+            Lines added by the user
+
+        percentage_line_flux_must_be_below_continuum    : `float`
+            Percent the line flux must be lower than the continuum
+
+        ion_detection_threshold                         : `float`
+            Required significance of the ion detection
+
+        n_panels                                        : `integer`
+            Number of panels
+
+        n_panels_per_page                               : `integer`
+            Number of panels on each page
+
+        velocity_text                                   : `string`, optional
+            Note on the velocity correction shown in the panel plots
+            Default is ``""``.
+    """
+    #   Correct for radial velocity
+    wave_length = correct_for_radial_velocity(
+        wave_length,
+        flux,
+        velocity_correction,
+        object_name,
+        merge_type=merge_type,
+    )
+
+    #   Plot merged data in one plot
+    print(f"{Bcolors.BOLD}   Plot spectra{Bcolors.ENDC}")
+    plot_merged(
+        wave_length,
+        flux,
+        object_name,
+        normalize,
+        merge_type=merge_type,
+    )
+
+    #   Identify lines
+    lines = generate_lines_from_file(
+        wave_length,
+        flux,
+        ion_list,
+        line_file=line_file,
+        percentage_line_flux_must_be_below_continuum=percentage_line_flux_must_be_below_continuum,
+        ion_detection_threshold=ion_detection_threshold,
+    )
+
+    #   Plot merged data in individual panels
+    plot_panels_fabian(
+        wave_length,
+        flux,
+        object_name,
+        normalize,
+        merge_line_dicts(lines, manual_lines),
+        n_panels=n_panels,
+        merge_type=merge_type,
+        continuum=continuum,
+        n_panels_per_page=n_panels_per_page,
+        velocity_text=velocity_text,
+    )
+
+
+def check_configuration(normalize, norm_version, individual_orders,
+                        norm_individual):
+    """
+        Check the configuration before the data are processed
+
+        Raises
+        ------
+        SystemExit
+            If an option has an unknown value or specutils is required but
+            not installed
+    """
+    known_versions = ('median_max_window', 'specutils_continuum')
+    if norm_version not in known_versions:
+        raise SystemExit(
+            f"{Bcolors.FAIL}Unknown normalization version "
+            f"norm_version = '{norm_version}'. Possibilities: "
+            f"{', '.join(known_versions)}{Bcolors.ENDC}"
+        )
+
+    needs_specutils = normalize and (
+        norm_version == 'specutils_continuum'
+        or (individual_orders and norm_individual)
+    )
+    if needs_specutils:
+        try:
+            import specutils  # noqa: F401
+        except ImportError:
+            raise SystemExit(
+                f"{Bcolors.FAIL}The normalization with specutils "
+                f"(norm_version = 'specutils_continuum' or norm_individual = "
+                f"True) requires the package specutils, which is not "
+                f"installed. Use norm_version = 'median_max_window' or install "
+                f"specutils.{Bcolors.ENDC}"
+            )
 
 
 ############################################################################
@@ -2970,11 +2822,44 @@ if __name__ == '__main__':
     ###
     #   Prepare stuff
     #
+    check_configuration(normalize, norm_version, individual_orders,
+                        norm_individual)
+
     #  Sanitize object name
     object_name = object_name.replace(' ', '_')
 
     #  Create output directory
     os.makedirs("output", exist_ok=True)
+
+    #   Velocity the spectra are corrected for
+    velocity_correction = radial_velocity
+    velocity_text = (
+        f"Corrected for radial velocity "
+        fr"$v_{{\mathrm{{rad}}}}={round(radial_velocity, 2)}$ km/s"
+    )
+
+    #   Options that are the same for both merging procedures
+    processing_options = dict(
+        object_name=object_name,
+        normalize=normalize,
+        velocity_correction=velocity_correction,
+        ion_list=ions,
+        line_file=line_file,
+        manual_lines=manual_lines,
+        percentage_line_flux_must_be_below_continuum=percentage_line_flux_must_be_below_continuum,
+        ion_detection_threshold=ion_detection_threshold,
+        n_panels=n_panels,
+        n_panels_per_page=n_panels_per_page,
+        velocity_text=velocity_text,
+    )
+    normalization_options = dict(
+        normalize=normalize,
+        norm_version=norm_version,
+        object_name=object_name,
+        median_window=median_window,
+        porder=porder,
+        balmer_wing_width=balmer_wing_width,
+    )
 
     ########################################################################
     #                         MIDAS merged spectrum                        #
@@ -2983,139 +2868,30 @@ if __name__ == '__main__':
         f"{Bcolors.BOLD}Processing spectrum merged by MIDAS{Bcolors.ENDC}"
     )
 
-    ###
-    #   Load spectra
-    #
-    #   Select FIT or fit
+    #   Read the spectrum
     file_with_merged_spectrum = check_file_name(file_with_merged_spectrum)
-
-    #   Open fits file and read the data section and header section into a
-    #   2-dimensional array
     print(f"{Bcolors.BOLD}   Read files ...{Bcolors.ENDC}")
     wave_merged, flux_merged = read_baches_merged(file_with_merged_spectrum)
 
-    ###
     #   Normalize flux
-    #
     if normalize:
         print(
             f"{Bcolors.BOLD}   Normalize merged MIDAS spectrum{Bcolors.ENDC}"
         )
-        if norm_version == 'specutils_continuum':
-            wave_merged, flux_merged = normalize_spectrum_interval(
-                wave_merged,
-                flux_merged,
-                median_window,
-                porder,
-            )
-            wave_merged = wave_merged.value
-            flux_merged = flux_merged.value
-            continuum = None
-        elif norm_version == 'median_max_window':
-            wave_merged = wave_merged.value
-            flux_merged = flux_merged.value
-            flux_merged, continuum = normalize_spectrum_fabian(
-                wave_merged,
-                flux_merged,
-                object_name=object_name,
-                **balmer_lines_to_skip(balmer_wing_width),
-            )
-        else:
-            print(
-                f"{Bcolors.FAIL}   Normalize method not known. Check variable:"
-                f" 'norm_version'. Skipping normalization!{Bcolors.ENDC}"
-            )
-            continuum = None
-    else:
-        wave_merged = wave_merged.value
-        flux_merged = flux_merged.value
-        continuum = None
-
-    ###
-    #   Correct for radial velocity -> 1) calculate barycentric velocity
-    #                                     correction
-    #                                  2) add radial velocity
-    #
-    velocity_correction = radial_velocity
-    bvc = None
-    if correct_bary:
-        try:
-            bvc = bary_correction(file_with_merged_spectrum)
-            print(
-                f"{Bcolors.BOLD}   Barycentric velocity correction: "
-                f"{bvc:.2f} km/s{Bcolors.ENDC}"
-            )
-        except (KeyError, ValueError, RuntimeError) as error:
-            print(
-                f"{Bcolors.WARNING}   Barycentric velocity correction could "
-                f"not be determined ({error}). Assume 0 km/s.{Bcolors.ENDC}"
-            )
-            bvc = 0.
-        velocity_correction = radial_velocity - bvc
-
-    wave_merged = correct_for_radial_velocity(
+    wave_merged, flux_merged, continuum = normalize_merged_spectrum(
         wave_merged,
         flux_merged,
-        velocity_correction,
-        object_name,
-        # plot=True,
-        merge_type='MIDAS',
+        **normalization_options,
     )
 
-    ###
-    #   Plot merged data in one plot
-    #
-    print(f"{Bcolors.BOLD}   Plot spectra{Bcolors.ENDC}")
-    plot_merged(
+    #   Line identification and plots
+    process_spectrum(
         wave_merged,
         flux_merged,
-        object_name,
-        normalize,
-        merge_type='MIDAS',
+        continuum,
+        'MIDAS',
+        **processing_options,
     )
-
-    ###
-    #   Plot merged data in individual panels
-    #
-    if panel_version == 'old':
-        plot_panels(
-            wave_merged,
-            flux_merged,
-            object_name,
-            normalize,
-            line_file,
-            panel_wave_range,
-            merge_type='MIDAS',
-        )
-    elif panel_version == 'default':
-        #   Generate ident lines
-        lines = generate_lines_from_file(
-            wave_merged,
-            flux_merged,
-            ions,
-            line_file=line_file,
-            percentage_line_flux_must_be_below_continuum=percentage_line_flux_must_be_below_continuum,
-            ion_detection_threshold=ion_detection_threshold,
-        )
-
-        plot_panels_fabian(
-            wave_merged,
-            flux_merged,
-            object_name,
-            normalize,
-            merge_line_dicts(lines, manual_lines),
-            n_panels=n_panels,
-            merge_type='MIDAS',
-            radial_velocity=radial_velocity,
-            continuum=continuum,
-            n_panels_per_page=n_panels_per_page,
-            barycentric_correction=bvc,
-        )
-    else:
-        print(
-            f"{Bcolors.FAIL}   Version for panel version not known. Check "
-            f"variable: 'panel_version'. Skipping panel plot!{Bcolors.ENDC}"
-        )
 
     ########################################################################
     #                           Individual orders                          #
@@ -3123,14 +2899,9 @@ if __name__ == '__main__':
     if individual_orders:
         print(f"{Bcolors.BOLD}Processing individual orders{Bcolors.ENDC}")
 
-        ###
-        #   Load spectra
-        #
-        #   Select FIT or fit
+        #   Read the orders
         file_with_orders = check_file_name(file_with_orders)
-
-        #   Open fits file and read the data and header section
-        print(f"{Bcolors.BOLD}   Read files ...{Bcolors.ENDC}.")
+        print(f"{Bcolors.BOLD}   Read files ...{Bcolors.ENDC}")
         wave_list, flux_list = read_baches(file_with_orders)
 
         if normalize and norm_individual:
@@ -3141,22 +2912,21 @@ if __name__ == '__main__':
                 f"{Bcolors.BOLD}   Normalize individual "
                 f"orders...{Bcolors.ENDC}"
             )
-
-            orders = []
-            for i, wave in enumerate(wave_list):
-                orders.append(
-                    Spectrum1D(spectral_axis=wave, flux=flux_list[i])
-                )
-
-            #   Normalize & merge spectra
+            orders = [
+                make_spectrum(wave, flux)
+                for wave, flux in zip(wave_list, flux_list)
+            ]
             merged_wave, merged_flux = normalize_and_merge_spectra(
                 orders,
                 median_window=median_window,
                 normalization_order=porder,
             )
+            merged_wave, merged_flux, continuum = (
+                merged_wave.value, merged_flux.value, None
+            )
         else:
             ###
-            #   Merge orders
+            #   Merge orders and normalize the merged spectrum
             #
             if debug_plot:
                 #   Prepare plot
@@ -3165,124 +2935,37 @@ if __name__ == '__main__':
                 plt.ylabel('Relative flux')
                 plt.grid(visible=True, axis='y')
 
-            #   Process each order
             merged_wave, merged_flux = merge_spectra(
                 wave_list,
                 flux_list,
                 trim_value_start_order=trim_value_start_order,
+                trim_value_start_first_order=trim_value_start_first_order,
                 debug_plot=debug_plot,
             )
 
             if debug_plot:
                 #   Plot merged spectrum
                 plt.step(merged_wave, merged_flux, ls='--')
-
                 plt.show()
                 plt.close()
 
-        ###
-        #   Normalize merged spectrum
-        #
-        if normalize and not norm_individual:
-            print(
-                f"{Bcolors.BOLD}   Normalize merged spectrum{Bcolors.ENDC}"
-            )
-            if norm_version == 'specutils_continuum':
-                merged_wave, merged_flux = normalize_spectrum_interval(
-                    merged_wave,
-                    merged_flux,
-                    median_window,
-                    porder,
-                )
-                merged_wave = merged_wave.value
-                merged_flux = merged_flux.value
-                continuum = None
-            elif norm_version == 'median_max_window':
-                merged_wave = merged_wave.value
-                merged_flux = merged_flux.value
-                merged_flux, continuum = normalize_spectrum_fabian(
-                    merged_wave,
-                    merged_flux,
-                    object_name=object_name,
-                    **balmer_lines_to_skip(balmer_wing_width),
-                )
-            else:
+            if normalize:
                 print(
-                    f"{Bcolors.FAIL}   Normalize method not known. "
-                    f"Check variable: 'norm_version'. Skipping "
-                    f"normalization!{Bcolors.ENDC}"
+                    f"{Bcolors.BOLD}   Normalize merged spectrum{Bcolors.ENDC}"
                 )
-        else:
-            merged_wave = merged_wave.value
-            merged_flux = merged_flux.value
-            continuum = None
+            merged_wave, merged_flux, continuum = normalize_merged_spectrum(
+                merged_wave,
+                merged_flux,
+                **normalization_options,
+            )
 
-        ###
-        #   Correct for radial velocity
-        #
-        merged_wave = correct_for_radial_velocity(
+        #   Line identification and plots
+        process_spectrum(
             merged_wave,
             merged_flux,
-            velocity_correction,
-            object_name,
-            # plot=True,
-            merge_type='PYTHON',
+            continuum,
+            'PYTHON',
+            **processing_options,
         )
-
-        ###
-        #   Plot merged data in one plot
-        #
-        print(f"{Bcolors.BOLD}   Plot spectra{Bcolors.ENDC}")
-        plot_merged(
-            merged_wave,
-            merged_flux,
-            object_name,
-            normalize,
-            merge_type='PYTHON',
-        )
-
-        ###
-        #   Plot merged data in individual panels
-        #
-        if panel_version == 'old':
-            plot_panels(
-                merged_wave,
-                merged_flux,
-                object_name,
-                normalize,
-                line_file,
-                panel_wave_range,
-                merge_type='PYTHON',
-            )
-        elif panel_version == 'default':
-            #   Generate ident lines
-            lines = generate_lines_from_file(
-                merged_wave,
-                merged_flux,
-                ions,
-                line_file=line_file,
-                percentage_line_flux_must_be_below_continuum=percentage_line_flux_must_be_below_continuum,
-            ion_detection_threshold=ion_detection_threshold,
-            )
-
-            plot_panels_fabian(
-                merged_wave,
-                merged_flux,
-                object_name,
-                normalize,
-                merge_line_dicts(lines, manual_lines),
-                n_panels=n_panels,
-                merge_type='PYTHON',
-                radial_velocity=radial_velocity,
-                continuum=continuum,
-                n_panels_per_page=n_panels_per_page,
-                barycentric_correction=bvc,
-            )
-        else:
-            print(
-                f"{Bcolors.FAIL}   Version for panel version not known. "
-                f"Check variable: 'panel_version'. Skipping panel "
-                f"plot!{Bcolors.ENDC}"
-            )
 
     print(f'{Bcolors.OKGREEN}DONE{Bcolors.ENDC}')

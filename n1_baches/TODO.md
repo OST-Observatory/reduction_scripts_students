@@ -9,12 +9,15 @@ automated only in the supervisor version are listed in
 
 ## Data quality
 
-- **Spikes in the spectra**: the raw orders contain single pixels with
-  extreme values (up to +-6e5 ADU, mainly at the order edges), and the
-  normalized MIDAS spectrum of OST 179 still has about 100 pixels with
-  negative flux. The line identification and the line table are robust
-  against them, but the plots still show them. A despiking step before the
-  normalization could clean up the plots.
+- **Weak lines in the line table**: the equivalent widths of weak lines
+  change by 5-25 % if the typical line width of the spectrum changes
+  slightly (e.g. Cor Caroli with and without spike removal), since the fit
+  window and the allowed widths follow from it. Possible improvements:
+  fit window per line from the measured width of the strong lines nearby,
+  or a direct integration as a second value.
+- **Extreme blue end**: below about 4110 Å, the spectra are so noisy that
+  the spike removal does not take effect there (OST 179). Possibly cut the
+  spectrum where the S/N drops below a limit.
 - **Hydrogen equivalent widths**: without `balmer_wing_width`, the
   normalization removes part of the Balmer wings of hot stars, so the
   equivalent widths in the line table are too small. In cool stars, the
@@ -22,13 +25,11 @@ automated only in the supervisor version are listed in
 - **Remove `norm_individual`** (deprecated, specutils): after the next
   lab course term, if nobody needs it.
 
-## Code structure
+## Tests
 
-- **Regression test**: a small test with reference spectra (e.g. OST 179,
-  Deneb, Alkaid, Star 3), which checks the detected ions, the number of
-  marked lines and the line widths and velocity offsets in the line table.
-  A test harness exists outside the repository so far. Open question:
-  where to keep the test spectra (several MB).
+- Regression and unit tests are in
+  `reduction_scripts_supervisors/n1/tests` until the spectroscopy repository
+  exists (`python -m pytest tests` in `n1`). Extend them with every change.
 
 ## Plot layout
 

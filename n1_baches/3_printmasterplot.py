@@ -61,6 +61,13 @@ n_panels_per_page: int = 5
 n_panels: int = 20
 
 ###
+#   Remove spikes (cosmic rays, bad pixels) from the merged spectra?
+#   Only features of 1-2 pixels that are much narrower than the spectral
+#   lines are replaced by the median of their neighbors.
+#   Possibilities: True or False
+remove_spikes: bool = True
+
+###
 #   Normalization ?
 #   Possibilities: True or False
 #
@@ -1171,6 +1178,104 @@ def normalize_spectrum_fabian(wave_length, flux, object_name="",
         )
 
     return normalized_flux, continuum
+
+
+#   Spike removal: minimum deviation from the median of the neighboring
+#   pixels (in units of the local noise), minimum fraction of the deviation
+#   from the local continuum (about 0.25 for resolved absorption lines and
+#   about 1 for spikes), width [pixel] of the median filter, width [pixel]
+#   of the window for the local noise, and minimum noise (fraction of the
+#   continuum; very smooth spectra would otherwise give false spikes)
+SPIKE_SIGMA = 5.
+SPIKE_FRACTION = 0.5
+SPIKE_MEDIAN_WIDTH = 5
+SPIKE_NOISE_WIDTH = 201
+SPIKE_MIN_NOISE = 1e-3
+
+
+def find_spikes(wave_length, flux):
+    """
+        Find spikes (cosmic rays, bad pixels): pixels that deviate strongly
+        from the median of their neighbors, where this deviation is most of
+        the deviation from the local continuum. Spikes upwards must also be
+        clearly above the continuum. Spectral lines are resolved
+        (spread over at least 3 pixels), so that their central pixel
+        deviates from the median of the neighbors only by about a quarter
+        of the line depth.
+
+        Parameters
+        ----------
+        wave_length         : `numpy.ndarray`
+            Wavelength data (sorted)
+
+        flux                : `numpy.ndarray`
+            Flux data
+
+        Returns
+        -------
+        spikes              : `numpy.ndarray` of `bool`
+            Mask of the spike pixels
+
+        median_flux         : `numpy.ndarray`
+            Median filtered flux (replacement values)
+    """
+    flux = np.asarray(flux, dtype=float)
+    median_flux = median_filter(flux, size=SPIKE_MEDIAN_WIDTH, mode='nearest')
+    residual = flux - median_flux
+
+    #   Local noise from the differences between pixels two pixels apart
+    #   (DER_SNR, see `signal_to_noise_ratio`). The scatter of ``residual``
+    #   is not suitable, since it is 0 whenever the pixel is the median.
+    padded = np.pad(flux, 2, mode='edge')
+    second_differences = np.abs(2. * flux - padded[:-4] - padded[4:])
+    noise = 1.482602 / np.sqrt(6.) * median_filter(
+        second_differences, size=SPIKE_NOISE_WIDTH, mode='mirror',
+    )
+
+    step = np.median(np.diff(wave_length))
+    n_continuum = max(int(25. / step), 3)
+    continuum = percentile_filter(
+        median_flux, 90, size=n_continuum, mode='nearest',
+    )
+    deviation = flux - continuum
+    noise = np.maximum(noise, SPIKE_MIN_NOISE * np.abs(continuum))
+
+    #   Positive deviations must also be clearly above the continuum (the
+    #   flux between two close lines is a local maximum close to the
+    #   continuum)
+    spikes = ((np.abs(residual) > SPIKE_SIGMA * noise)
+              & (np.abs(residual) > SPIKE_FRACTION * np.abs(deviation))
+              & ((residual < 0.) | (deviation > SPIKE_SIGMA * noise)))
+    return spikes, median_flux
+
+
+def remove_spikes_from_spectrum(wave_length, flux):
+    """
+        Replace spikes by the median of the neighboring pixels, see
+        `find_spikes`
+
+        Parameters
+        ----------
+        wave_length         : `astropy.units.Quantity` or `numpy.ndarray`
+            Wavelength data
+
+        flux                : `astropy.units.Quantity` or `numpy.ndarray`
+            Flux data
+
+        Returns
+        -------
+                            : same type as ``flux``
+            Flux without spikes
+    """
+    unit = getattr(flux, "unit", None)
+    values = np.array(getattr(flux, "value", flux), dtype=float)
+    spikes, median_flux = find_spikes(
+        np.asarray(getattr(wave_length, "value", wave_length), dtype=float),
+        values,
+    )
+    values[spikes] = median_flux[spikes]
+    print(f"      Removed {np.sum(spikes)} spike pixel(s)")
+    return values * unit if unit is not None else values
 
 
 def balmer_lines_to_skip(width):
@@ -2731,6 +2836,19 @@ def line_table(wave_length, flux, lines_dict, normalize):
     return table.sort_values("wavelength_lab_A", ignore_index=True)
 
 
+#   Decimal places of the columns in the line table file
+LINE_TABLE_DECIMALS = {
+    "wavelength_lab_A": 3,
+    "wavelength_fit_A": 3,
+    "velocity_offset_km_s": 1,
+    "depth": 3,
+    "fwhm_A": 3,
+    "equivalent_width_mA": 1,
+    "equivalent_width_error_mA": 1,
+    "significance_sigma": 2,
+}
+
+
 def write_line_table(table, file_path):
     """
         Write the line table as CSV file
@@ -2744,7 +2862,7 @@ def write_line_table(table, file_path):
             Path to the CSV file
     """
     print(f"      Write line table{Bcolors.OKBLUE} {file_path} {Bcolors.ENDC}")
-    table.to_csv(file_path, index=False, float_format="%.4g")
+    table.round(LINE_TABLE_DECIMALS).to_csv(file_path, index=False)
 
 
 #   Overlap of neighboring panels (fraction of the panel width)
@@ -2983,9 +3101,10 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
 
 def normalize_merged_spectrum(wave_length, flux, normalize, norm_version,
                               object_name, median_window=61, porder=5,
-                              balmer_wing_width=0.):
+                              balmer_wing_width=0., remove_spikes=False):
     """
-        Normalize a merged spectrum (if requested) and strip the units
+        Remove spikes and normalize a merged spectrum (if requested) and
+        strip the units
 
         Parameters
         ----------
@@ -3019,6 +3138,10 @@ def normalize_merged_spectrum(wave_length, flux, normalize, norm_version,
             continuum estimate (``median_max_window``)
             Default is ``0``.
 
+        remove_spikes       : `boolean`, optional
+            If ``True``, spikes are removed, see `find_spikes`.
+            Default is ``False``.
+
         Returns
         -------
         wave_length         : `numpy.ndarray`
@@ -3030,6 +3153,9 @@ def normalize_merged_spectrum(wave_length, flux, normalize, norm_version,
         continuum           : `numpy.ndarray` or `None`
             Continuum (``median_max_window`` only)
     """
+    if remove_spikes:
+        flux = remove_spikes_from_spectrum(wave_length, flux)
+
     if not normalize:
         return wave_length.value, flux.value, None
 
@@ -3248,6 +3374,7 @@ if __name__ == '__main__':
         median_window=median_window,
         porder=porder,
         balmer_wing_width=balmer_wing_width,
+        remove_spikes=remove_spikes,
     )
 
     ########################################################################

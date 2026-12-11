@@ -15,11 +15,13 @@ automated only in the supervisor version are listed in
   4.3 Å without, 6.5 Å with a 50 Å mask). In cool stars, the integration
   window contains metal lines. The supervisor version sets the mask
   automatically.
-- **Ions with only one strong line**: Mg II in A stars has practically
-  only the line at 4481 Å. Since the contribution of each line to the
-  significance of an ion is limited (protection against artifacts), Mg II
-  reaches only 4.5 sigma in Deneb and is not marked, although the line is
-  obvious. Possibly allow single very strong lines for such ions.
+- **Broad lines and the comparison positions**: the ion detection
+  compares the depth at a line with positions 2.5-15 Å away. For fast
+  rotators (Alkaid), the inner comparison positions are still within the
+  line, so single broad lines are hardly significant (Mg II 4481 in Alkaid:
+  0.6 sigma). In Cor Caroli (Ap star), Mg II 4481 reaches 4.6 sigma and is
+  just not marked. Possibly scale the comparison offsets with the typical
+  line width.
 - **Remove `norm_individual`** (deprecated, specutils): after the next
   lab course term, if nobody needs it.
 

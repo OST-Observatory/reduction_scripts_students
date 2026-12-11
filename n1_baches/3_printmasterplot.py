@@ -319,7 +319,7 @@ def correct_for_radial_velocity(wave_length, flux, radial_velocity, name_obj,
         else:
             axis.set_ylim(0., np.nanmax(flux[in_range]) * 1.2)
     axis.set_ylabel("Normalized flux" if normalize else "Relative flux")
-    add_idents_fabian(
+    add_line_labels(
         {
             "Na I D$_2$": [[SODIUM_D_LINES[0], "center"]],
             "Na I D$_1$": [[SODIUM_D_LINES[1], "center"]],
@@ -1129,10 +1129,10 @@ def merge_spectra(wave_length, flux, trim_value_start_order=400,
     return resampled_wavelength, median_merged_flux * flux_unit
 
 
-def normalize_spectrum_fabian(wave_length, flux, object_name="",
-                              lines_to_skip=None,
-                              range_to_skip_around_lines_to_skip=None,
-                              continuum_percentile=95.):
+def normalize_spectrum_median_max_window(wave_length, flux, object_name="",
+                                         lines_to_skip=None,
+                                         range_to_skip_around_lines_to_skip=None,
+                                         continuum_percentile=95.):
     """
         Normalize a spectrum to its continuum
 
@@ -1347,7 +1347,7 @@ def remove_spikes_from_spectrum(wave_length, flux):
 
 def balmer_lines_to_skip(width):
     """
-        Keyword arguments for `normalize_spectrum_fabian` that exclude the
+        Keyword arguments for `normalize_spectrum_median_max_window` that exclude the
         hydrogen lines (``BALMER_LINES``) with +/- ``width`` Å from the
         continuum estimate. Nothing is excluded for ``width <= 0``.
     """
@@ -1624,7 +1624,7 @@ def shade_telluric_bands(axis, x_limits):
             )
 
 
-def add_idents_fabian(lines_dict, x_plotting_limits, current_subplot):
+def add_line_labels(lines_dict, x_plotting_limits, current_subplot):
     """
         Add idents to the plot: a short tick at the top of the panel and a
         label above the panel. Labels that would overlap are placed at
@@ -1779,7 +1779,7 @@ def plot_merged(wave_length_merged, flux_merged, object_name, normalize,
     shade_telluric_bands(axis, x_limit)
 
     #   Mark the Balmer lines
-    add_idents_fabian(
+    add_line_labels(
         {"HI": [[balmer_line, "center"] for balmer_line in BALMER_LINES]},
         x_limit,
         axis,
@@ -1931,6 +1931,15 @@ LINE_DETECTION_SIGMA = 2.
 #   the significance of an ion. A single artifact (cosmic ray, bad pixel)
 #   close to a line can then not make an ion significant on its own.
 MAX_LINE_SIGNIFICANCE = 5.
+
+#   An ion whose strongest line is at least this much (in dex of
+#   ``loggf - theta * chi_low``) stronger than all its other lines can be
+#   detected with this line alone, see `dominant_line_evidence`
+DOMINANT_LINE_GAP = 1.
+#   Minimum ratio of the line depth (excess) with the widest and the
+#   narrowest smoothing for such a line: real lines 0.6-1.0 in the test
+#   spectra, artifacts of 1-3 pixels about 0.25
+DOMINANT_LINE_MIN_DEPTH_RATIO = 0.4
 
 #   Fraction of the observed line depth that a line must be expected to
 #   explain to be marked. Prevents that a weak line of a present ion is
@@ -2154,7 +2163,8 @@ def ion_evidence(ion_lines, wave_length, depths, claimed_wave_lengths):
         ``N_LINES_ION_TEST`` lines. Both smoothing widths are tried as well
         (``SMOOTHING_WIDTHS``). The most significant combination is kept.
         The contribution of a single line is limited to
-        ``MAX_LINE_SIGNIFICANCE``.
+        ``MAX_LINE_SIGNIFICANCE``. Ions with one dominant line are tested
+        with this line alone, see `dominant_line_evidence`.
         Features explained by other ions (``claimed_wave_lengths``)
         are skipped, so that blends do not count as evidence.
 
@@ -2199,13 +2209,8 @@ def ion_evidence(ion_lines, wave_length, depths, claimed_wave_lengths):
 
         #   Skip telluric bands, hydrogen lines and claimed features
         usable = (outside_telluric_bands(line_wave_lengths)
-                  & outside_balmer_lines(line_wave_lengths))
-        if claimed_wave_lengths.size:
-            distance = np.min(np.abs(
-                line_wave_lengths[:, np.newaxis]
-                - claimed_wave_lengths[np.newaxis, :]
-            ), axis=1)
-            usable &= distance > CLAIM_DISTANCE
+                  & outside_balmer_lines(line_wave_lengths)
+                  & not_claimed(line_wave_lengths, claimed_wave_lengths))
         line_wave_lengths = line_wave_lengths[usable]
 
         _, excess, scatter = line_excess(
@@ -2228,6 +2233,97 @@ def ion_evidence(ion_lines, wave_length, depths, claimed_wave_lengths):
         n_lines = np.argmax(significance[2:]) + 3
         if significance[n_lines - 1] > best[0]:
             best = (significance[n_lines - 1], theta, n_lines, depth_index)
+
+    #   Ions with one dominant line (e.g. Mg II 4481 in A stars)
+    dominant = dominant_line_evidence(
+        ion_lines, wave_length, depths, claimed_wave_lengths,
+    )
+    if dominant[0] > best[0]:
+        best = dominant
+    return best
+
+
+def not_claimed(line_wave_lengths, claimed_wave_lengths):
+    """
+        Mask that is `True` for lines that are not close to features
+        explained by other ions (see ``CLAIM_DISTANCE``)
+    """
+    if not claimed_wave_lengths.size:
+        return np.ones(len(line_wave_lengths), dtype=bool)
+    distance = np.min(np.abs(
+        line_wave_lengths[:, np.newaxis] - claimed_wave_lengths[np.newaxis, :]
+    ), axis=1)
+    return distance > CLAIM_DISTANCE
+
+
+def dominant_line_evidence(ion_lines, wave_length, depths,
+                           claimed_wave_lengths):
+    """
+        Significance of an ion from its strongest line alone, if this line
+        is at least ``DOMINANT_LINE_GAP`` dex stronger than all other lines
+        of the ion (e.g. Mg II 4481, Sr II 4216, Li I 6708). Such ions show
+        only this one line, so the test with several lines in `ion_evidence`
+        cannot detect them.
+
+        The significance of the line is not limited to
+        ``MAX_LINE_SIGNIFICANCE`` here, but it must be reached with both
+        smoothing widths (the smaller value counts), and the line must be
+        resolved (``DOMINANT_LINE_MIN_DEPTH_RATIO``), so that a narrow
+        artifact does not count. The line must not be explained by another
+        ion.
+
+        Parameters
+        ----------
+        ion_lines               : `pandas.DataFrame`
+            Lines of the ion
+
+        wave_length             : `numpy.ndarray`
+            Wavelength data of the spectrum
+
+        depths                  : `list` of `numpy.ndarray`
+            Depth spectra for the ``SMOOTHING_WIDTHS``
+
+        claimed_wave_lengths    : `numpy.ndarray`
+            Wavelengths of features explained by other ions
+
+        Returns
+        -------
+            See `ion_evidence` (number of lines: 1)
+    """
+    best = (-np.inf, None, 0, 0)
+    for theta in THETA_GRID:
+        line_wave_lengths, strength = strongest_lines(
+            ion_lines, theta, 10 * N_LINES_ION_TEST,
+        )
+        usable = (outside_telluric_bands(line_wave_lengths)
+                  & outside_balmer_lines(line_wave_lengths))
+        line_wave_lengths, strength = line_wave_lengths[usable], strength[usable]
+        selected = independent_lines(line_wave_lengths, 2)
+        if len(selected) == 0:
+            continue
+        dominant = selected[0]
+        if (len(selected) > 1
+                and strength[dominant] - strength[selected[1]] < DOMINANT_LINE_GAP):
+            continue
+        line = line_wave_lengths[dominant:dominant + 1]
+        if not not_claimed(line, claimed_wave_lengths)[0]:
+            continue
+
+        excesses, significances = [], []
+        for depth in depths:
+            _, excess, scatter = line_excess(line, wave_length, depth)
+            excesses.append(excess[0])
+            significances.append(excess[0] / scatter[0])
+        if not np.all(np.isfinite(significances)):
+            continue
+        #   Resolved line: loses less depth with the wide smoothing than a
+        #   narrow artifact
+        if not excesses[-1] >= DOMINANT_LINE_MIN_DEPTH_RATIO * excesses[0]:
+            continue
+        depth_index = int(np.argmin(significances))
+        significance = significances[depth_index]
+        if significance > best[0]:
+            best = (significance, theta, 1, depth_index)
     return best
 
 
@@ -2282,8 +2378,10 @@ def ion_line_table(ion_lines, theta, n_reference, wave_length, depth):
     #   Reference: the strongest independent lines outside the hydrogen lines
     expected = np.zeros(len(line_wave_lengths))
     outside_balmer = np.flatnonzero(outside_balmer_lines(line_wave_lengths))
+    #   (for a detection with one dominant line: only this line)
+    n_reference_lines = 1 if n_reference == 1 else max(n_reference, 3)
     reference = outside_balmer[
-        independent_lines(line_wave_lengths[outside_balmer], max(n_reference, 3))
+        independent_lines(line_wave_lengths[outside_balmer], n_reference_lines)
     ]
     if len(reference):
         reference_excess = max(np.mean(excess[reference]), 0.)
@@ -2755,7 +2853,7 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
         )
 
     #   Labels are centered on the lines (overlapping labels are placed at
-    #   different heights in the plot, see `add_idents_fabian`)
+    #   different heights in the plot, see `add_line_labels`)
     selected.sort(key=lambda label: label["wave"])
     line_dict = {}
     for label in selected:
@@ -3061,7 +3159,7 @@ def line_table(wave_length, flux, lines_dict, normalize):
     wave_length = np.asarray(wave_length, dtype=float)
     normalized_flux = np.asarray(flux, dtype=float)
     if not normalize:
-        normalized_flux, _ = normalize_spectrum_fabian(
+        normalized_flux, _ = normalize_spectrum_median_max_window(
             wave_length, normalized_flux,
         )
     depth_spectrum = line_depth_spectrum(
@@ -3247,10 +3345,10 @@ def signal_to_noise_ratio(flux):
     return np.median(flux[2:-2][continuum_region]) / noise
 
 
-def plot_panels_fabian(wave_length, flux, object_name, normalize,
-                       lines_to_mark, n_panels=21, merge_type='',
-                       continuum=None, n_panels_per_page=5,
-                       velocity_text=""):
+def plot_panels(wave_length, flux, object_name, normalize,
+                lines_to_mark, n_panels=21, merge_type='',
+                continuum=None, n_panels_per_page=5,
+                velocity_text=""):
     """
         Plot merged data in individual panels and create PDFs
 
@@ -3326,7 +3424,7 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
         )
         axes = axes[:, 0]
         #   Fixed layout (instead of ``tight_layout``), so that the label
-        #   positions computed in `add_idents_fabian` stay valid
+        #   positions computed in `add_line_labels` stay valid
         figure.subplots_adjust(
             left=0.09, right=0.97, top=1. - 1.6 / PAGE_HEIGHT, bottom=0.05,
             hspace=0.6,
@@ -3363,7 +3461,7 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
 def plot_panel(axis, wave_length, flux, continuum, normalize, show_continuum,
                lines_to_mark):
     """
-        Plot one panel of the spectrum, see `plot_panels_fabian`
+        Plot one panel of the spectrum, see `plot_panels`
 
         Parameters
         ----------
@@ -3386,7 +3484,7 @@ def plot_panel(axis, wave_length, flux, continuum, normalize, show_continuum,
             If `True`, the continuum is plotted as well.
 
         lines_to_mark           : `dictionary`
-            Line information, see `add_idents_fabian`
+            Line information, see `add_line_labels`
     """
     axis.step(
         wave_length, flux, where="mid", color=COLOR_SPECTRUM, linewidth=0.7,
@@ -3426,7 +3524,7 @@ def plot_panel(axis, wave_length, flux, continuum, normalize, show_continuum,
         )
 
     #   Line identifications
-    add_idents_fabian(lines_to_mark, x_limit, axis)
+    add_line_labels(lines_to_mark, x_limit, axis)
 
 
 def normalize_merged_spectrum(wave_length, flux, normalize, norm_version,
@@ -3499,7 +3597,7 @@ def normalize_merged_spectrum(wave_length, flux, normalize, norm_version,
         return wave_length.value, flux.value, None
 
     wave_length = wave_length.value
-    flux, continuum = normalize_spectrum_fabian(
+    flux, continuum = normalize_spectrum_median_max_window(
         wave_length,
         flux.value,
         object_name=object_name,
@@ -3683,7 +3781,7 @@ def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
     )
 
     #   Plot merged data in individual panels
-    plot_panels_fabian(
+    plot_panels(
         wave_length,
         flux,
         object_name,

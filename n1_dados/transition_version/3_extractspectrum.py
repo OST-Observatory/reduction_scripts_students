@@ -268,7 +268,7 @@ def extract_spectrum_data(
     return spectrum_1d
 
 
-def add_idents_fabian(
+def add_line_labels(
         lines_dict, x_plotting_limits, current_subplot,
         add_wave_length_to_idents: bool = False):
     """
@@ -328,7 +328,7 @@ def add_idents_fabian(
                 )
 
 
-def plot_panels_fabian(
+def plot_panels(
         wave_length, flux, object_name, normalize, lines_to_mark, n_panels=21,
         merge_type='', radial_velocity=0., continuum=None, n_panels_per_page=5,
         add_wave_length_to_idents: bool = False):
@@ -486,7 +486,7 @@ def plot_panels_fabian(
             )
 
         #   Plot line identifier
-        add_idents_fabian(
+        add_line_labels(
             lines_to_mark,
             x_limit,
             axes[axis_index],
@@ -643,7 +643,7 @@ def plot_merged(
     plt.plot(wave_length_merged, flux_merged, 'b-', linewidth=0.5)
 
     #   Plot line identifier
-    add_idents_fabian(
+    add_line_labels(
         lines_to_mark,
         (np.amin(wave_length_merged), np.amax(wave_length_merged)),
         plt.gca(),
@@ -1391,9 +1391,9 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
     return line_dict
 
 
-def normalize_spectrum_fabian(wave_length, flux, object_name="",
-                              lines_to_skip=None,
-                              range_to_skip_around_lines_to_skip=None):
+def normalize_spectrum_median_max_window(wave_length, flux, object_name="",
+                                         lines_to_skip=None,
+                                         range_to_skip_around_lines_to_skip=None):
     """
         Normalize a spectrum to its continuum
 
@@ -1631,7 +1631,7 @@ def main() -> None:
             flux = flux.value
             continuum = None
         elif norm_version == 'median_max_window':
-            flux, continuum = normalize_spectrum_fabian(
+            flux, continuum = normalize_spectrum_median_max_window(
                 wavelength,
                 flux,
                 object_name=object_name,
@@ -1699,7 +1699,7 @@ def main() -> None:
     ###
     #   Plot merged data in individual panels
     #
-    plot_panels_fabian(
+    plot_panels(
         wavelength,
         flux,
         object_name,

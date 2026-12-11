@@ -160,6 +160,7 @@ from scipy.ndimage import (
 from scipy.constants import c
 
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.ticker import MultipleLocator
 
 
 ############################################################################
@@ -177,7 +178,44 @@ class Bcolors:
     UNDERLINE = '\033[4m'
 
 
-plt.rcParams['pdf.fonttype'] = 42
+#   Plot style shared by all plots: closed frame, thin spectrum line,
+#   recessive grey axes, the spectrum in blue and the hydrogen lines in orange
+#   (blue/orange are distinguishable with color vision deficiencies)
+COLOR_TEXT = "#191919"
+COLOR_TEXT_SECONDARY = "#666666"
+COLOR_FRAME = "#666666"
+COLOR_GRID = "#d9d9d9"
+COLOR_SPECTRUM = "#257de0"
+COLOR_SPECTRUM_LIGHT = "#9dc8f7"
+COLOR_HYDROGEN = "#f47230"
+COLOR_TELLURIC = "#ececec"
+#   Background of labels within the panels (readable on top of the spectrum)
+LABEL_BACKGROUND = dict(
+    facecolor="white", edgecolor="none", alpha=0.75, boxstyle="square,pad=0.15",
+)
+PLOT_STYLE = {
+    "pdf.fonttype": 42,
+    "font.size": 9,
+    "text.color": COLOR_TEXT,
+    "axes.edgecolor": COLOR_FRAME,
+    "axes.linewidth": 0.8,
+    "axes.labelcolor": COLOR_TEXT_SECONDARY,
+    "axes.labelsize": 9,
+    "axes.axisbelow": True,
+    "xtick.color": COLOR_FRAME,
+    "ytick.color": COLOR_FRAME,
+    "xtick.labelcolor": COLOR_TEXT_SECONDARY,
+    "ytick.labelcolor": COLOR_TEXT_SECONDARY,
+    "xtick.labelsize": 8,
+    "ytick.labelsize": 8,
+    "xtick.major.size": 3,
+    "ytick.major.size": 3,
+    "xtick.minor.visible": True,
+    "xtick.minor.size": 1.5,
+    "legend.frameon": False,
+    "legend.fontsize": 8,
+}
+plt.rcParams.update(PLOT_STYLE)
 
 font = {'family': 'serif',
         'color': 'red',
@@ -204,8 +242,12 @@ def consecutive(data, step_size=1):
     return np.split(data, np.where(np.diff(data) != step_size)[0] + 1)
 
 
+#   Wavelengths [Å] of the sodium D lines (D2, D1)
+SODIUM_D_LINES = (5889.95, 5895.92)
+
+
 def correct_for_radial_velocity(wave_length, flux, radial_velocity, name_obj,
-                                plot=False, merge_type=None):
+                                plot=False, merge_type=None, normalize=True):
     """
         Correct wave length array for radial velocity
 
@@ -232,6 +274,10 @@ def correct_for_radial_velocity(wave_length, flux, radial_velocity, name_obj,
              the filename.
             Default is ``None``.
 
+        normalize           : `boolean`, optional
+            If `True`, it is assumed that the flux is normalized.
+            Default is ``True``.
+
         Returns
         -------
         corr_wl             : `numpy.ndarray`
@@ -245,28 +291,49 @@ def correct_for_radial_velocity(wave_length, flux, radial_velocity, name_obj,
     else:
         corrected_wave_length = wave_length
 
-    #   Get plot limits -> use line wavelength + a margin of 20AA
-    id_x_min = np.argmin(np.abs(corrected_wave_length - (5889.95 - 20)))
-    id_x_max = np.argmin(np.abs(corrected_wave_length - (5895.92 + 20)))
-
-    plt.plot(
-        corrected_wave_length[id_x_min:id_x_max],
-        flux[id_x_min:id_x_max],
-        label="Measured Flux",
-        zorder=5,
-        color="navy",
+    #   Plot the vicinity of the sodium D lines (margin of 20 Å)
+    x_limit = (SODIUM_D_LINES[0] - 20., SODIUM_D_LINES[1] + 20.)
+    in_range = ((corrected_wave_length > x_limit[0])
+                & (corrected_wave_length < x_limit[1]))
+    figure, axis = plt.subplots(figsize=(6.5, 4.2))
+    figure.subplots_adjust(left=0.12, right=0.96, top=0.74, bottom=0.13)
+    if radial_velocity:
+        subtitle = f"Corrected for the radial velocity ({radial_velocity:+.2f} km/s)"
+    else:
+        subtitle = "Not corrected for the radial velocity"
+    add_plot_header(
+        figure, f"{name_obj.replace('_', ' ')} · sodium D doublet", subtitle,
     )
-    plt.title(f"Vicinity of the sodium D doublet for star {name_obj}")
-    plt.axvline(5889.95, color="grey", linestyle="--", zorder=3)
-    plt.axvline(5895.92, color="grey", linestyle="--", zorder=3)
-    plt.tight_layout()
+    axis.step(
+        corrected_wave_length[in_range], flux[in_range], where="mid",
+        color=COLOR_SPECTRUM, linewidth=0.8, zorder=3,
+    )
+    axis.set_xlim(x_limit)
+    axis.set_xlabel("Wavelength [Å]")
+    if np.any(in_range):
+        if normalize:
+            axis.set_ylim(
+                0., max(1.35, np.nanpercentile(flux[in_range], 99.5) * 1.15),
+            )
+            axis.axhline(1., color=COLOR_GRID, linewidth=0.8, zorder=1)
+        else:
+            axis.set_ylim(0., np.nanmax(flux[in_range]) * 1.2)
+    axis.set_ylabel("Normalized flux" if normalize else "Relative flux")
+    add_idents_fabian(
+        {
+            "Na I D$_2$": [[SODIUM_D_LINES[0], "center"]],
+            "Na I D$_1$": [[SODIUM_D_LINES[1], "center"]],
+        },
+        x_limit,
+        axis,
+    )
     if plot:
         plt.show()
     if merge_type is not None:
-        plt.savefig(f"output/Vicinity_sodium_{name_obj}_{merge_type}.pdf")
+        figure.savefig(f"output/Vicinity_sodium_{name_obj}_{merge_type}.pdf")
     else:
-        plt.savefig(f"output/Vicinity_sodium_{name_obj}.pdf")
-    plt.close()
+        figure.savefig(f"output/Vicinity_sodium_{name_obj}.pdf")
+    plt.close(figure)
 
     return corrected_wave_length
 
@@ -1437,17 +1504,132 @@ def check_file_name(file_name):
 
 #   Line labels above the panels: up to ``LABEL_LEVELS`` heights, starting
 #   at ``LABEL_BASE_HEIGHT`` with a distance of ``LABEL_LEVEL_HEIGHT`` (in
-#   units of the panel height), and minimum gap [points] between labels
+#   units of the panel height), and minimum gap [points] between labels. The
+#   lines are marked by a short tick at the top of the panel (from
+#   ``LABEL_TICK_START`` to the upper edge), so that the spectrum stays
+#   visible.
 LABEL_LEVELS = 3
 LABEL_BASE_HEIGHT = 1.02
 LABEL_LEVEL_HEIGHT = 0.14
 LABEL_GAP = 3.
+LABEL_TICK_START = 0.86
+LABEL_FONT_SIZE = 7.5
+
+ROMAN_NUMERALS = ["I", "II", "III", "IV", "V"]
+
+
+def spectroscopic_label(identifier, wave_length=None):
+    """
+        Ion name in the usual notation of spectroscopy, e.g. ``FeII`` ->
+        ``Fe II``, ``FeI/CrI`` -> ``Fe I/Cr I``; hydrogen lines of the Balmer
+        series get their names (H alpha, H beta, ...)
+
+        Parameters
+        ----------
+        identifier          : `string`
+            Ion identifier as in the line file (e.g. ``FeII``)
+
+        wave_length         : `float`, optional
+            Wavelength [Å] of the line (for the names of the Balmer lines)
+            Default is ``None``.
+
+        Returns
+        -------
+                            : `string`
+            Label (with matplotlib math text for Greek letters)
+    """
+    if identifier == "HI" and wave_length is not None:
+        for balmer_wave_length, name in zip(BALMER_LINES, BALMER_NAMES):
+            if abs(balmer_wave_length - wave_length) < 2.:
+                return name
+    ions = []
+    for ion in identifier.split("/"):
+        for numeral in sorted(ROMAN_NUMERALS, key=len, reverse=True):
+            element = ion[:-len(numeral)]
+            if (ion.endswith(numeral) and element.isalpha()
+                    and element[0].isupper()
+                    and element[1:] in ("", element[1:].lower())):
+                ion = f"{element} {numeral}"
+                break
+        ions.append(ion)
+    return "/".join(ions)
+
+
+def add_plot_header(figure, title, subtitle=""):
+    """
+        Title (bold) and subtitle (grey) at the upper left of the figure, at a
+        fixed distance from the upper edge
+
+        Parameters
+        ----------
+        figure              : `matplotlib.figure.Figure`
+            Figure
+
+        title               : `string`
+            Title
+
+        subtitle            : `string`, optional
+            Subtitle, e.g. the note on the velocity correction
+            Default is ``""``.
+    """
+    height = figure.get_figheight()
+    figure.text(
+        0.06, 1. - 0.25 / height, title,
+        fontsize=14, fontweight="bold", va="top",
+    )
+    if subtitle:
+        figure.text(
+            0.06, 1. - 0.52 / height, subtitle,
+            fontsize=9, color=COLOR_TEXT_SECONDARY, va="top",
+            linespacing=1.5,
+        )
+
+
+def merge_text(merge_type):
+    """
+        Note on the merging procedure for the plot subtitles, e.g.
+        ``Orders merged with Python``
+    """
+    if not merge_type:
+        return ""
+    return f"Orders merged with {MERGE_TYPE_NAMES.get(merge_type, merge_type)}"
+
+
+MERGE_TYPE_NAMES = {"PYTHON": "Python", "MIDAS": "MIDAS"}
+
+
+def shade_telluric_bands(axis, x_limits):
+    """
+        Shade the telluric absorption bands (``TELLURIC_BANDS``) and label
+        them at the bottom of the panel
+
+        Parameters
+        ----------
+        axis                : `matplotlib.axes.Axes`
+            Panel
+
+        x_limits            : `tuple` of `float`
+            Wavelength range of the panel
+    """
+    for (band_start, band_end), name in zip(TELLURIC_BANDS, TELLURIC_BAND_NAMES):
+        if band_start < x_limits[1] and band_end > x_limits[0]:
+            start = max(band_start, x_limits[0])
+            end = min(band_end, x_limits[1])
+            axis.axvspan(start, end, color=COLOR_TELLURIC, linewidth=0, zorder=0)
+            axis.text(
+                (start + end) / 2., 0.03, name,
+                transform=axis.get_xaxis_transform(),
+                ha="center", va="bottom", fontsize=7,
+                color=COLOR_TEXT_SECONDARY, zorder=6, bbox=LABEL_BACKGROUND,
+            )
 
 
 def add_idents_fabian(lines_dict, x_plotting_limits, current_subplot):
     """
-        Add idents to the plot. Labels that would overlap are placed at
-        different heights (up to ``LABEL_LEVELS``).
+        Add idents to the plot: a short tick at the top of the panel and a
+        label above the panel. Labels that would overlap are placed at
+        different heights (up to ``LABEL_LEVELS``). Hydrogen lines are
+        orange.
 
         Parameters
         ----------
@@ -1479,12 +1661,16 @@ def add_idents_fabian(lines_dict, x_plotting_limits, current_subplot):
     occupied = [[] for _ in range(LABEL_LEVELS)]
     for line_wave_length, identifier, alignment in labels:
         text = current_subplot.annotate(
-            identifier,
+            spectroscopic_label(identifier, line_wave_length),
             xy=(line_wave_length, LABEL_BASE_HEIGHT),
             xycoords=x_axis_transform,
             ha=alignment,
             va="bottom",
+            fontsize=LABEL_FONT_SIZE,
             annotation_clip=False,
+            #   Above the connectors of the raised labels
+            bbox=LABEL_BACKGROUND,
+            zorder=7,
         )
         extent = text.get_window_extent(renderer)
         left, right = extent.x0 - gap, extent.x1 + gap
@@ -1498,15 +1684,26 @@ def add_idents_fabian(lines_dict, x_plotting_limits, current_subplot):
         level = min(range(LABEL_LEVELS), key=lambda lv: (overlap(lv) > 0., overlap(lv), lv))
         occupied[level].append((left, right))
         #   ``xyann`` is the position of the text (``xy`` only the anchor)
-        text.xy = (line_wave_length, LABEL_BASE_HEIGHT + level * LABEL_LEVEL_HEIGHT)
+        height = LABEL_BASE_HEIGHT + level * LABEL_LEVEL_HEIGHT
+        text.xy = (line_wave_length, height)
         text.xyann = text.xy
 
-        current_subplot.axvline(
-            line_wave_length,
-            color="lightgrey",
-            linestyle="--",
-            zorder=1,
+        #   Tick at the top of the panel, connected to raised labels
+        hydrogen = identifier == "HI"
+        current_subplot.plot(
+            [line_wave_length, line_wave_length],
+            [LABEL_TICK_START, height if level else 1.],
+            transform=x_axis_transform,
+            color=COLOR_HYDROGEN if hydrogen else COLOR_TEXT_SECONDARY,
+            linewidth=1.2 if hydrogen else 0.8,
+            solid_capstyle="butt",
+            clip_on=False,
+            zorder=6,
         )
+
+
+#   Width [Å] of the running median in the plot of the total spectrum
+TOTAL_SPECTRUM_MEDIAN_WIDTH = 3.
 
 
 def plot_merged(wave_length_merged, flux_merged, object_name, normalize,
@@ -1539,41 +1736,61 @@ def plot_merged(wave_length_merged, flux_merged, object_name, normalize,
         f'{Bcolors.ENDC}'
     )
 
-    #   Define figure
-    figure = plt.figure(figsize=(10, 5))
-
-    #   Set plot range
-    flux_offset = (max(flux_merged) - min(flux_merged)) * 0.02
-    plt.ylim([min(flux_merged) - flux_offset, max(flux_merged) + flux_offset])
-    wave_length_offset = (max(wave_length_merged) - min(wave_length_merged)) * 0.02
-    plt.xlim([
-        min(wave_length_merged) - wave_length_offset,
-        max(wave_length_merged) + wave_length_offset
-    ])
-
-    #   Set title and label etc.
-    plt.suptitle(
-        f"{object_name.replace('_', ' ')} (orders merged by {merge_type})"
+    #   Figure with a fixed layout (room for the header and the labels)
+    figure, axis = plt.subplots(figsize=(11.69, 4.6))
+    figure.subplots_adjust(left=0.06, right=0.98, top=0.76, bottom=0.12)
+    add_plot_header(
+        figure,
+        f"{object_name.replace('_', ' ')} · BACHES spectrum, all orders",
+        merge_text(merge_type),
     )
-    plt.xlabel(r'Wavelength $\lambda\,[\AA]$')
+
+    #   Measured spectrum (light) and its running median over
+    #   ``TOTAL_SPECTRUM_MEDIAN_WIDTH`` Å, which shows the broad features
+    wave_length_merged = np.asarray(wave_length_merged, dtype=float)
+    flux_merged = np.asarray(flux_merged, dtype=float)
+    step = np.nanmedian(np.diff(wave_length_merged))
+    median_size = int(TOTAL_SPECTRUM_MEDIAN_WIDTH / step) | 1
+    flux_median = median_filter(flux_merged, size=median_size, mode="nearest")
+    axis.plot(
+        wave_length_merged, flux_merged, color=COLOR_SPECTRUM_LIGHT,
+        linewidth=0.3, zorder=2, label="Measured",
+    )
+    axis.plot(
+        wave_length_merged, flux_median, color=COLOR_SPECTRUM, linewidth=0.9,
+        zorder=3, label=f"Median over {TOTAL_SPECTRUM_MEDIAN_WIDTH:g} Å",
+    )
+
+    #   Ranges and labels
+    x_limit = (np.nanmin(wave_length_merged), np.nanmax(wave_length_merged))
+    axis.set_xlim(x_limit)
+    axis.set_xlabel("Wavelength [Å]")
     if normalize:
-        plt.ylabel('Normalized flux')
-
-        #   Set plot range
-        min_flux = np.max([np.min(flux_merged) * 0.94, 0])
-        max_flux = np.min([np.max(flux_merged) * 1.06, 2])
-        plt.ylim([min_flux, max_flux])
+        axis.set_ylim(0., 1.6)
+        axis.yaxis.set_major_locator(MultipleLocator(0.5))
+        axis.axhline(1., color=COLOR_GRID, linewidth=0.8, zorder=1)
+        axis.set_ylabel("Normalized flux")
     else:
-        plt.ylabel('Relative flux')
-        min_flux = np.max([np.min(flux_merged) * 0.94, 0])
-        max_flux = np.max(flux_merged) * 1.06
-        plt.ylim([min_flux, max_flux])
+        axis.set_ylim(
+            max(np.nanmin(flux_median) * 0.9, 0.),
+            np.nanpercentile(flux_merged, 99.5) * 1.2,
+        )
+        axis.set_ylabel("Relative flux")
+    shade_telluric_bands(axis, x_limit)
 
-    plt.tick_params(top=True, right=True, which='both', direction='in')
-    plt.minorticks_on()
-
-    #   Plot spectrum
-    plt.plot(wave_length_merged, flux_merged, 'b-', linewidth=0.5)
+    #   Mark the Balmer lines
+    add_idents_fabian(
+        {"HI": [[balmer_line, "center"] for balmer_line in BALMER_LINES]},
+        x_limit,
+        axis,
+    )
+    legend = axis.legend(
+        loc="lower right", bbox_to_anchor=(1., 1.12), ncol=2,
+        borderaxespad=0.,
+    )
+    #   Lines in the legend thicker than in the plot, so that they are visible
+    for legend_line in legend.get_lines():
+        legend_line.set_linewidth(2.)
 
     #   Save spectrum as PDF file
     print(
@@ -1585,10 +1802,9 @@ def plot_merged(wave_length_merged, flux_merged, object_name, normalize,
         f'output/spectrum_total_{merge_type}-merged_{object_name}.pdf'
     )
 
-    pp.savefig(figure, dpi=300, transparent=True)
+    pp.savefig(figure, dpi=300)
     pp.close()
-    plt.clf()
-    plt.close()
+    plt.close(figure)
 
     #   Write data to CSV file
     print(
@@ -1668,6 +1884,7 @@ def replace_arabic_with_roman_numbers(string):
 #   Lines in these ranges are neither used to decide whether an ion is
 #   present nor marked in the plot (except for hydrogen).
 TELLURIC_BANDS = [(6270., 6330.), (6860., 6960.), (7160., 7340.), (7590., 7700.)]
+TELLURIC_BAND_NAMES = ["O$_2$", "O$_2$ B", "H$_2$O", "O$_2$ A"]
 
 #   Inverse excitation temperatures theta = 5040 K / T (about 25000 K to
 #   3900 K) that are tried to rank the lines within one ion
@@ -1684,6 +1901,7 @@ COMPARISON_OFFSETS = np.concatenate(
 #   comparison, so lines within ``BALMER_EXCLUSION`` Å are not used to
 #   decide whether another ion is present.
 BALMER_LINES = [4101.73, 4340.46, 4861.32, 6562.80]
+BALMER_NAMES = [r"H$\delta$", r"H$\gamma$", r"H$\beta$", r"H$\alpha$"]
 BALMER_EXCLUSION = 10.
 
 #   Half width [Å] of the window in which the line minimum is searched
@@ -2965,6 +3183,9 @@ def write_line_table(table, file_path):
 #   Overlap of neighboring panels (fraction of the panel width)
 PANEL_OVERLAP = 0.02
 
+#   Height [inch] of the pages with the panels (A4)
+PAGE_HEIGHT = 11.6
+
 
 def signal_to_noise_ratio(flux):
     """
@@ -3073,121 +3294,115 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
     else:
         cont_split = [0 for _ in wave_split]
 
-    #   Initialize plot
-    figure, axes = plt.subplots(n_panels_per_page, 1, figsize=(8.2, 11.6))
-
-    for i, [wave_length_element, flux_element, continuum_element] in (
-            enumerate(zip(wave_split, flux_split, cont_split))):
-        #   Axis index
-        axis_index = i
-        while axis_index >= 0:
-            axis_index -= n_panels_per_page
-        i += 1
-
-        # plt.tick_params(top=True, right=True, which='both', direction='in')
-        # plt.minorticks_on()
-
-        current_axis = axes[axis_index]
-
-        #   Plot data
-        current_axis.step(
-            wave_length_element,
-            flux_element,
-            color='#0066ff',
-            zorder=5,
-            label="Measured",
+    n_pages = math.ceil(n_panels / n_panels_per_page)
+    title = f"{object_name.replace('_', ' ')} · BACHES spectrum"
+    for page in range(n_pages):
+        figure, axes = plt.subplots(
+            n_panels_per_page, 1, figsize=(8.2, PAGE_HEIGHT), squeeze=False,
         )
-
-        #   Plot continuum (only meaningful for the not normalized flux)
-        if continuum is not None and not normalize:
-            current_axis.plot(
-                wave_length_element,
-                continuum_element,
-                color='red',
-                zorder=5,
-                label="Continuum",
-            )
-
-        #   Set ranges
-        x_limit = (np.amin(wave_length_element), np.amax(wave_length_element))
-        current_axis.set_xlim(x_limit)
-        if normalize:
-            min_flux = 0.
-            max_flux = np.min([np.amax(flux_element) * 1.06, 2])
-            current_axis.set_ylabel('Normalized flux')
-            current_axis.axhline(
-                1.0,
-                color="darkgrey",
-                linestyle="-",
-                linewidth=0.5,
-                zorder=1,
-            )
-        else:
-            min_flux = np.max([np.amin(flux_element) * 0.94, 0])
-            max_flux = np.amax(flux_element) * 1.06
-            current_axis.set_ylabel('Relative flux')
-        current_axis.set_ylim([min_flux, max_flux])
-
-        #   Shade telluric absorption bands
-        telluric_label = "Telluric bands"
-        for band_start, band_end in TELLURIC_BANDS:
-            if band_start < x_limit[1] and band_end > x_limit[0]:
-                current_axis.axvspan(
-                    max(band_start, x_limit[0]),
-                    min(band_end, x_limit[1]),
-                    color="lightgrey",
-                    alpha=0.5,
-                    linewidth=0,
-                    zorder=0,
-                    label=telluric_label,
-                )
-                telluric_label = None
-
-        current_axis.legend(loc="lower right")
-
-        #   Signal-to-noise ratio of the panel
-        signal_to_noise = signal_to_noise_ratio(flux_element)
-        if np.isfinite(signal_to_noise):
-            current_axis.text(
-                0.01,
-                0.05,
-                f"S/N ≈ {signal_to_noise:.0f}",
-                transform=current_axis.transAxes,
-                fontsize=9,
-                zorder=6,
-                bbox=dict(facecolor="white", edgecolor="none", alpha=0.7),
-            )
-
-        #   Set plot title (with the note on the velocity correction),
-        #   labels, etc.
-        title = (
-            f"Spectrum of {object_name} ({merge_type}) - Page "
-            f"[{math.ceil(i / n_panels_per_page)}/"
-            f"{math.ceil(n_panels / n_panels_per_page)}]"
+        axes = axes[:, 0]
+        #   Fixed layout (instead of ``tight_layout``), so that the label
+        #   positions computed in `add_idents_fabian` stay valid
+        figure.subplots_adjust(
+            left=0.09, right=0.97, top=1. - 1.6 / PAGE_HEIGHT, bottom=0.05,
+            hspace=0.6,
         )
+        #   The note on the velocity correction gets its own line (long in
+        #   the supervisor version)
+        subtitle = " · ".join(part for part in [
+            merge_text(merge_type), f"page {page + 1} of {n_pages}",
+        ] if part)
         if velocity_text:
-            title += f"\n{velocity_text}"
-        figure.suptitle(title, fontsize=13)
+            subtitle += f"\n{velocity_text}"
+        add_plot_header(figure, title, subtitle)
 
-        axes[n_panels_per_page - 1].set_xlabel(r"$\lambda$ [Å]")
-
-        #   Plot line identifier
-        add_idents_fabian(lines_to_mark, x_limit, axes[axis_index])
-
-        #   Save plot
-        if i % n_panels_per_page == 0 or i == n_panels:
-            figure.tight_layout()
-            pdf_file.savefig(figure)
-            plt.close(figure)
-            figure, axes = plt.subplots(
-                n_panels_per_page,
-                1,
-                figsize=(8.2, 11.6),
+        for axis_index, axis in enumerate(axes):
+            panel = page * n_panels_per_page + axis_index
+            if panel >= n_panels:
+                axis.set_visible(False)
+                continue
+            plot_panel(
+                axis, wave_split[panel], flux_split[panel], cont_split[panel],
+                normalize, continuum is not None and not normalize,
+                lines_to_mark,
             )
+            axis.set_xlabel("Wavelength [Å]" if panel == n_panels - 1
+                            or axis_index == n_panels_per_page - 1 else "")
 
-    plt.close(figure)
+        pdf_file.savefig(figure)
+        plt.close(figure)
+
     pdf_file.close()
     print(f"      Create{Bcolors.OKBLUE} {file_path} {Bcolors.ENDC}")
+
+
+def plot_panel(axis, wave_length, flux, continuum, normalize, show_continuum,
+               lines_to_mark):
+    """
+        Plot one panel of the spectrum, see `plot_panels_fabian`
+
+        Parameters
+        ----------
+        axis                    : `matplotlib.axes.Axes`
+            Panel
+
+        wave_length             : `numpy.ndarray`
+            Wavelength data of the panel
+
+        flux                    : `numpy.ndarray`
+            Flux data of the panel
+
+        continuum               : `numpy.ndarray` or `integer`
+            Continuum of the panel
+
+        normalize               : `boolean`
+            If `True`, it is assumed that the flux is normalized.
+
+        show_continuum          : `boolean`
+            If `True`, the continuum is plotted as well.
+
+        lines_to_mark           : `dictionary`
+            Line information, see `add_idents_fabian`
+    """
+    axis.step(
+        wave_length, flux, where="mid", color=COLOR_SPECTRUM, linewidth=0.7,
+        zorder=3, label="Measured",
+    )
+    if show_continuum:
+        axis.plot(
+            wave_length, continuum, color=COLOR_TEXT, linewidth=0.8, zorder=4,
+            label="Continuum",
+        )
+        axis.legend(loc="lower right")
+
+    #   Ranges: room above the spectrum for the line ticks
+    x_limit = (np.amin(wave_length), np.amax(wave_length))
+    axis.set_xlim(x_limit)
+    if normalize:
+        max_flux = min(max(1.3, np.nanpercentile(flux, 99.5) * 1.12), 1.8)
+        axis.set_ylim(0., max_flux)
+        axis.yaxis.set_major_locator(MultipleLocator(0.5))
+        axis.axhline(1., color=COLOR_GRID, linewidth=0.8, zorder=1)
+        axis.set_ylabel("Normalized flux")
+    else:
+        axis.set_ylim(
+            max(np.nanmin(flux) * 0.94, 0.), np.nanpercentile(flux, 99.5) * 1.2,
+        )
+        axis.set_ylabel("Relative flux")
+
+    shade_telluric_bands(axis, x_limit)
+
+    #   Signal-to-noise ratio of the panel
+    signal_to_noise = signal_to_noise_ratio(flux)
+    if np.isfinite(signal_to_noise):
+        axis.text(
+            0.006, 0.05, f"S/N ≈ {signal_to_noise:.0f}",
+            transform=axis.transAxes, fontsize=7.5,
+            color=COLOR_TEXT_SECONDARY, zorder=6, bbox=LABEL_BACKGROUND,
+        )
+
+    #   Line identifications
+    add_idents_fabian(lines_to_mark, x_limit, axis)
 
 
 def normalize_merged_spectrum(wave_length, flux, normalize, norm_version,
@@ -3337,6 +3552,7 @@ def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
         velocity_correction,
         object_name,
         merge_type=merge_type,
+        normalize=normalize,
     )
 
     #   Plot merged data in one plot

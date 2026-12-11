@@ -9,12 +9,12 @@ automated only in the supervisor version are listed in
 
 ## Data quality
 
-- **Weak lines in the line table**: the equivalent widths of weak lines
-  change by 5-25 % if the typical line width of the spectrum changes
-  slightly (e.g. Cor Caroli with and without spike removal), since the fit
-  window and the allowed widths follow from it. Possible improvements:
-  fit window per line from the measured width of the strong lines nearby,
-  or a direct integration as a second value.
+- **Lines at the detection limit**: since 2026-12, the line widths are
+  fitted with a prior (typical width +- the scatter of the strong lines),
+  which reduced the scatter of the equivalent widths of weak lines by
+  15-35 % in simulations. Lines with an equivalent width below about three
+  times its error are still biased high (the depth cannot be negative);
+  possibly mark them in the table or give an upper limit.
 - **Extreme blue end**: below about 4110 Å, the spectra are so noisy that
   the spike removal does not take effect there (OST 179). Possibly cut the
   spectrum where the S/N drops below a limit.

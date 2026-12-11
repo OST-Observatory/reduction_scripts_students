@@ -1435,9 +1435,19 @@ def check_file_name(file_name):
     )
 
 
+#   Line labels above the panels: up to ``LABEL_LEVELS`` heights, starting
+#   at ``LABEL_BASE_HEIGHT`` with a distance of ``LABEL_LEVEL_HEIGHT`` (in
+#   units of the panel height), and minimum gap [points] between labels
+LABEL_LEVELS = 3
+LABEL_BASE_HEIGHT = 1.02
+LABEL_LEVEL_HEIGHT = 0.14
+LABEL_GAP = 3.
+
+
 def add_idents_fabian(lines_dict, x_plotting_limits, current_subplot):
     """
-        Add idents to the plot
+        Add idents to the plot. Labels that would overlap are placed at
+        different heights (up to ``LABEL_LEVELS``).
 
         Parameters
         ----------
@@ -1451,37 +1461,52 @@ def add_idents_fabian(lines_dict, x_plotting_limits, current_subplot):
         current_subplot              : `matplotlib.pyplot.subplots`
             Plot to which the idents should be added.
     """
-    for line_identifier, line_locations in lines_dict.items():
-        line_wave_lengths = [location[0] for location in line_locations]
-        #   Restrict to line within plot range
-        mask = np.logical_and(
-            line_wave_lengths > x_plotting_limits[0],
-            line_wave_lengths < x_plotting_limits[1]
+    labels = sorted(
+        (float(location[0]), identifier, location[1])
+        for identifier, locations in lines_dict.items()
+        for location in locations
+        if x_plotting_limits[0] < float(location[0]) < x_plotting_limits[1]
+    )
+    if not labels:
+        return
+
+    figure = current_subplot.figure
+    renderer = figure.canvas.get_renderer()
+    gap = LABEL_GAP * figure.dpi / 72.
+    x_axis_transform = current_subplot.get_xaxis_transform()
+
+    #   Horizontal extents (display coordinates) of the labels per level
+    occupied = [[] for _ in range(LABEL_LEVELS)]
+    for line_wave_length, identifier, alignment in labels:
+        text = current_subplot.annotate(
+            identifier,
+            xy=(line_wave_length, LABEL_BASE_HEIGHT),
+            xycoords=x_axis_transform,
+            ha=alignment,
+            va="bottom",
+            annotation_clip=False,
         )
-        if sum(mask) != 0:
-            for location in line_locations:
-                #   Align parameter
-                align_parameter = location[1]
-                #   Wave length
-                line_wave_length = location[0]
+        extent = text.get_window_extent(renderer)
+        left, right = extent.x0 - gap, extent.x1 + gap
 
-                if not x_plotting_limits[0] < line_wave_length < x_plotting_limits[1]:
-                    continue
+        def overlap(level):
+            return sum(
+                max(0., min(right, other_right) - max(left, other_left))
+                for other_left, other_right in occupied[level]
+            )
 
-                #   Plot identifier
-                x_axis_transform = current_subplot.get_xaxis_transform()
-                current_subplot.annotate(
-                    line_identifier,
-                    xy=(line_wave_length, 1.05),
-                    xycoords=x_axis_transform,
-                    ha=align_parameter,
-                )
-                current_subplot.axvline(
-                    line_wave_length,
-                    color="lightgrey",
-                    linestyle="--",
-                    zorder=1,
-                )
+        level = min(range(LABEL_LEVELS), key=lambda lv: (overlap(lv) > 0., overlap(lv), lv))
+        occupied[level].append((left, right))
+        #   ``xyann`` is the position of the text (``xy`` only the anchor)
+        text.xy = (line_wave_length, LABEL_BASE_HEIGHT + level * LABEL_LEVEL_HEIGHT)
+        text.xyann = text.xy
+
+        current_subplot.axvline(
+            line_wave_length,
+            color="lightgrey",
+            linestyle="--",
+            zorder=1,
+        )
 
 
 def plot_merged(wave_length_merged, flux_merged, object_name, normalize,
@@ -1719,7 +1744,8 @@ BLEND_FRACTION = 0.33
 MAX_IONS_PER_LABEL = 3
 
 #   At most ``MAX_LINES_SAME_WINDOW`` labels within +/- ``LABEL_WINDOW`` Å
-MAX_LINES_SAME_WINDOW = 2
+#   (they are placed at different heights in the plot)
+MAX_LINES_SAME_WINDOW = 3
 LABEL_WINDOW = 4.
 
 #   Ions that were not requested are suggested if they are found with at
@@ -2510,26 +2536,13 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
             + f"{Bcolors.ENDC}"
         )
 
-    #   Set horizontal alignment of the label: point away from the closest
-    #   neighbouring label
+    #   Labels are centered on the lines (overlapping labels are placed at
+    #   different heights in the plot, see `add_idents_fabian`)
     selected.sort(key=lambda label: label["wave"])
     line_dict = {}
-    for index, label in enumerate(selected):
-        distance_left = (label["wave"] - selected[index - 1]["wave"]
-                         if index > 0 else np.inf)
-        distance_right = (selected[index + 1]["wave"] - label["wave"]
-                          if index < len(selected) - 1 else np.inf)
-        if min(distance_left, distance_right) > 10.:
-            alignment = "center"
-        elif distance_right < distance_left:
-            alignment = "right"
-        else:
-            alignment = "left"
-
+    for label in selected:
         identifier = "/".join(label["ions"])
-        line_dict.setdefault(identifier, []).append(
-            [label["wave"], alignment]
-        )
+        line_dict.setdefault(identifier, []).append([label["wave"], "center"])
 
     return line_dict
 
@@ -3061,24 +3074,18 @@ def plot_panels_fabian(wave_length, flux, object_name, normalize,
                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.7),
             )
 
-        #   Set plot title, labels, etc.
-        figure.suptitle(
+        #   Set plot title (with the note on the velocity correction),
+        #   labels, etc.
+        title = (
             f"Spectrum of {object_name} ({merge_type}) - Page "
             f"[{math.ceil(i / n_panels_per_page)}/"
-            f"{math.ceil(n_panels / n_panels_per_page)}]",
-            fontsize=15,
+            f"{math.ceil(n_panels / n_panels_per_page)}]"
         )
+        if velocity_text:
+            title += f"\n{velocity_text}"
+        figure.suptitle(title, fontsize=13)
 
         axes[n_panels_per_page - 1].set_xlabel(r"$\lambda$ [Å]")
-
-        if ((i - 1) % n_panels_per_page) == 0 and velocity_text:
-            axes[axis_index].annotate(
-                velocity_text,
-                xy=(axes[axis_index].get_xlim()[0], 1.125),
-                xycoords=axes[axis_index].get_xaxis_transform(),
-                ha="left",
-                fontsize=10,
-            )
 
         #   Plot line identifier
         add_idents_fabian(lines_to_mark, x_limit, axes[axis_index])

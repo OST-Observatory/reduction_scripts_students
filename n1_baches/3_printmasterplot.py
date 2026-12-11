@@ -2823,6 +2823,9 @@ WIDTH_SCATTER_MIN_SIGNIFICANCE = 20.
 WIDTH_SCATTER_MIN_LINES = 5
 WIDTH_SCATTER_LIMITS = (0.1, 0.3)
 HYDROGEN_HALF_WIDTH = 10.
+#   Lines with an equivalent width below this multiple of its error are
+#   not significantly detected: upper limit in the line table
+EQUIVALENT_WIDTH_DETECTION_LIMIT = 3.
 
 
 def gaussian_absorption(wave_length, continuum, depth, center, sigma):
@@ -3029,7 +3032,11 @@ def line_table(wave_length, flux, lines_dict, normalize):
 
         The equivalent widths refer to the normalized spectrum. Lines that
         are blended with other lines (identifier with ``/`` or close
-        neighbors) have less reliable values.
+        neighbors) have less reliable values. For lines whose equivalent
+        width is less than ``EQUIVALENT_WIDTH_DETECTION_LIMIT`` times its
+        error, the fitted value is biased high (the depth cannot be negative),
+        and an upper limit (``EQUIVALENT_WIDTH_DETECTION_LIMIT`` times the
+        error) is given in addition.
 
         Parameters
         ----------
@@ -3106,6 +3113,7 @@ def line_table(wave_length, flux, lines_dict, normalize):
                 "fwhm_A": np.nan,
                 "equivalent_width_mA": np.nan,
                 "equivalent_width_error_mA": np.nan,
+                "equivalent_width_upper_limit_mA": np.nan,
                 "significance_sigma": excess[0] / scatter[0],
                 "method": "",
             }
@@ -3141,12 +3149,19 @@ def line_table(wave_length, flux, lines_dict, normalize):
                             f"{sigma_prior[0]:.3f} A +-{100. * sigma_prior[1]:.0f} %"
                         ),
                     })
+            error = row["equivalent_width_error_mA"]
+            if (np.isfinite(error) and row["equivalent_width_mA"]
+                    < EQUIVALENT_WIDTH_DETECTION_LIMIT * error):
+                row["equivalent_width_upper_limit_mA"] = (
+                    EQUIVALENT_WIDTH_DETECTION_LIMIT * error
+                )
             rows.append(row)
 
     table = pd.DataFrame(rows, columns=[
         "identifier", "wavelength_lab_A", "wavelength_fit_A",
         "velocity_offset_km_s", "depth", "fwhm_A", "equivalent_width_mA",
-        "equivalent_width_error_mA", "significance_sigma", "method",
+        "equivalent_width_error_mA", "equivalent_width_upper_limit_mA",
+        "significance_sigma", "method",
     ])
     return table.sort_values("wavelength_lab_A", ignore_index=True)
 
@@ -3160,6 +3175,7 @@ LINE_TABLE_DECIMALS = {
     "fwhm_A": 3,
     "equivalent_width_mA": 1,
     "equivalent_width_error_mA": 1,
+    "equivalent_width_upper_limit_mA": 1,
     "significance_sigma": 2,
 }
 
@@ -3177,6 +3193,14 @@ def write_line_table(table, file_path):
             Path to the CSV file
     """
     print(f"      Write line table{Bcolors.OKBLUE} {file_path} {Bcolors.ENDC}")
+    n_limits = int(table["equivalent_width_upper_limit_mA"].notna().sum())
+    if n_limits:
+        print(
+            f"      {n_limits} of {len(table)} lines are not significantly "
+            f"detected (equivalent width < "
+            f"{EQUIVALENT_WIDTH_DETECTION_LIMIT:g} x error): see column "
+            f"equivalent_width_upper_limit_mA"
+        )
     table.round(LINE_TABLE_DECIMALS).to_csv(file_path, index=False)
 
 
@@ -3484,6 +3508,74 @@ def normalize_merged_spectrum(wave_length, flux, normalize, norm_version,
     return wave_length, flux, continuum
 
 
+#   The ends of the spectrum are removed in windows of ``EDGE_WINDOW`` Å as
+#   long as the S/N in the window is below ``EDGE_MIN_SIGNAL_TO_NOISE``
+#   (only windows connected to the ends). The S/N estimate is too low in
+#   regions with many lines (e.g. the blue part of cool stars, about 6-8 in
+#   Star 3 with an actual S/N of several tens), so the limit is low.
+EDGE_WINDOW = 20.
+EDGE_MIN_SIGNAL_TO_NOISE = 3.
+
+
+def trim_noisy_edges(wave_length, flux, continuum=None):
+    """
+        Remove the ends of the spectrum where the S/N is very low (see
+        ``EDGE_MIN_SIGNAL_TO_NOISE``)
+
+        Parameters
+        ----------
+        wave_length             : `numpy.ndarray`
+            Wavelength data
+
+        flux                    : `numpy.ndarray`
+            Flux data
+
+        continuum               : `numpy.ndarray` or `None`, optional
+            Continuum, trimmed in the same way
+            Default is ``None``.
+
+        Returns
+        -------
+        wave_length, flux, continuum
+            Trimmed data
+    """
+    wave_values = np.asarray(wave_length, dtype=float)
+    edges = np.arange(wave_values[0], wave_values[-1], EDGE_WINDOW)
+
+    def noisy(start):
+        window = (wave_values >= start) & (wave_values < start + EDGE_WINDOW)
+        if np.sum(window) < 20:
+            return True
+        signal_to_noise = signal_to_noise_ratio(np.asarray(flux)[window])
+        return not signal_to_noise >= EDGE_MIN_SIGNAL_TO_NOISE
+
+    first = 0
+    while first < len(edges) and noisy(edges[first]):
+        first += 1
+    last = len(edges) - 1
+    while last > first and noisy(edges[last]):
+        last -= 1
+    if first >= len(edges):
+        print(
+            f"{Bcolors.WARNING}      The S/N of the whole spectrum is below "
+            f"{EDGE_MIN_SIGNAL_TO_NOISE:g}, nothing is removed.{Bcolors.ENDC}"
+        )
+        return wave_length, flux, continuum
+
+    keep = ((wave_values >= edges[first])
+            & (wave_values < edges[last] + EDGE_WINDOW))
+    if np.all(keep):
+        return wave_length, flux, continuum
+    print(
+        f"      Remove the noisy ends (S/N < {EDGE_MIN_SIGNAL_TO_NOISE:g}): "
+        f"keep {wave_values[keep][0]:.0f}-{wave_values[keep][-1]:.0f} Å of "
+        f"{wave_values[0]:.0f}-{wave_values[-1]:.0f} Å"
+    )
+    if continuum is not None and np.ndim(continuum):
+        continuum = continuum[keep]
+    return wave_length[keep], flux[keep], continuum
+
+
 def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
                      normalize, velocity_correction, ion_list, line_file,
                      manual_lines, percentage_line_flux_must_be_below_continuum,
@@ -3545,6 +3637,11 @@ def process_spectrum(wave_length, flux, continuum, merge_type, object_name,
             Mark also the ions found in the spectrum that were not requested
             Default is ``False``.
     """
+    #   Remove the noisy ends of the spectrum
+    wave_length, flux, continuum = trim_noisy_edges(
+        wave_length, flux, continuum,
+    )
+
     #   Correct for radial velocity
     wave_length = correct_for_radial_velocity(
         wave_length,

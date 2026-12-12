@@ -158,6 +158,7 @@ from scipy.ndimage import (
     uniform_filter1d,
 )
 from scipy.constants import c
+from scipy.special import voigt_profile
 
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.ticker import MultipleLocator
@@ -338,16 +339,16 @@ def correct_for_radial_velocity(wave_length, flux, radial_velocity, name_obj,
     return corrected_wave_length
 
 
-def evaluate_flux_difference(scaling_factor, flux_1, flux_2):
+def count_matching_points(scaling_factors, flux_1, flux_2):
     """
-        Calculates the number of wavelength points for which the
-        flux difference is below a certain threshold, so this can
-        be maximized by an external function.
+        Number of points where the flux of two spectra differs by less than
+        2 % of the median flux of the first spectrum, for each scaling
+        factor of the second spectrum
 
         Parameters
         ----------
-        scaling_factor  : `float`
-            Initial value for the flux scaling between spectra
+        scaling_factors : `numpy.ndarray`
+            Scaling factors of the second spectrum
 
         flux_1          : `numpy.ndarray`
             Flux of spectrum 1
@@ -357,20 +358,16 @@ def evaluate_flux_difference(scaling_factor, flux_1, flux_2):
 
         Returns
         -------
-                        : `float`
-            Inverse of number of flux values below threshold
+                        : `numpy.ndarray`
+            Number of matching points for each factor
     """
-    #   Set flux threshold
     limit = np.abs(0.02 * np.nanmedian(flux_1))
-
-    #   Calculate points where flux differences is below the threshold
-    good_points = (np.abs(flux_1 - flux_2 * scaling_factor) < limit).sum()
-
-    #   Sanitize number of points, since we will return the inverse
-    if not good_points:
-        good_points = 0.00001
-
-    return 1. / good_points
+    overlap = np.isfinite(flux_1) & np.isfinite(flux_2)
+    flux_1, flux_2 = flux_1[overlap], flux_2[overlap]
+    return np.array([
+        np.sum(np.abs(flux_1 - factor * flux_2) < limit)
+        for factor in scaling_factors
+    ])
 
 
 def make_spectrum(wave_length, flux):
@@ -973,6 +970,12 @@ def adjust_intersected_spectra(flux_1, flux_2, debug_plot=False, wave_length=Non
     return flux_1, flux_2
 
 
+#   Search range (factor) around the median flux ratio and step (relative)
+#   for the scaling of neighboring orders, see `match_two_spectra`
+MATCH_FACTOR_RANGE = 2.
+MATCH_FACTOR_STEP = 0.001
+
+
 def match_two_spectra(flux_1, flux_2, initial_normalization_factor):
     """
         Normalize and adjust flux of two spectra
@@ -986,8 +989,8 @@ def match_two_spectra(flux_1, flux_2, initial_normalization_factor):
             Flux of second spectrum
 
         initial_normalization_factor    : `float`
-            Initial value for the minimization algorithm used to estimate
-            the flux difference between `flux_1` and `flux_2`. Usually the
+            Factor used if the spectra do not overlap or the flux ratio is
+            not defined. Usually the
             normalization factor of previous iteration/order
 
         Returns
@@ -1002,21 +1005,27 @@ def match_two_spectra(flux_1, flux_2, initial_normalization_factor):
         Idea: https://stackoverflow.com/questions/13846213/create-composite-spectrum-from-two-unnormalized-spectra
     """
 
-    #   Calculate normalization factor between `flux_1` and `flux_2`, using
-    #   scipy.optimize and a normalization function `evaluate_flux_difference`
-    optimization_result = optimize.basinhopping(
-        evaluate_flux_difference,
-        initial_normalization_factor,
-        1000,
-        minimizer_kwargs={'args': (flux_1, flux_2)}
-        # )
-    )
-    #   If the minimization algorithm fails, use the normalization factor of
-    #   previous order
-    if optimization_result.success:
-        norm_factor = optimization_result.x
-    else:
+    #   Scaling factor that maximizes the number of overlapping points with
+    #   a flux difference below 2 % (see `count_matching_points`). This
+    #   number is a step function of the factor, so a grid around the
+    #   median flux ratio is searched (``MATCH_FACTOR_RANGE``,
+    #   ``MATCH_FACTOR_STEP``); the center of the best factors is used. The
+    #   result is reproducible (a random search such as basinhopping gives
+    #   a different factor within the plateau in each run).
+    overlap = (np.isfinite(flux_1) & np.isfinite(flux_2)
+               & (np.asarray(flux_2) != 0.))
+    if np.sum(overlap) < 10:
         norm_factor = initial_normalization_factor
+    else:
+        ratio = np.median(np.asarray(flux_1)[overlap] / np.asarray(flux_2)[overlap])
+        if not (np.isfinite(ratio) and ratio > 0.):
+            ratio = initial_normalization_factor
+        factors = ratio * np.exp(np.arange(
+            -np.log(MATCH_FACTOR_RANGE), np.log(MATCH_FACTOR_RANGE),
+            MATCH_FACTOR_STEP,
+        ))
+        n_matching = count_matching_points(factors, flux_1, flux_2)
+        norm_factor = float(np.median(factors[n_matching == n_matching.max()]))
 
     #   Adjust flux and return
     return flux_2 * norm_factor, norm_factor
@@ -2900,7 +2909,8 @@ def merge_line_dicts(automatic_lines, manual_lines):
 #   the largest allowed sigma, since the local continuum level is fitted as
 #   well. The fitted center may deviate by ``FIT_CENTER_TOLERANCE`` [Å] from
 #   the laboratory wavelength. Hydrogen lines are integrated over
-#   +-``HYDROGEN_HALF_WIDTH`` [Å].
+#   +-``HYDROGEN_HALF_WIDTH`` [Å], metal lines in their wings are replaced
+#   by a fitted Voigt profile (see `hydrogen_equivalent_width`).
 #
 #   The width of weak lines is poorly determined by the data, and the
 #   equivalent width is proportional to it. Therefore, all lines are fitted
@@ -3123,6 +3133,104 @@ def integrated_equivalent_width(wave_length, normalized_flux,
     return float(np.sum(0.5 * (y[1:] + y[:-1]) * np.diff(x)))
 
 
+#   Hydrogen lines: pixels more than ``HYDROGEN_CLIP_SIGMA`` times the noise
+#   below the fitted Voigt profile (metal lines in the wings) are excluded,
+#   at most ``HYDROGEN_FIT_ITERATIONS`` iterations. In simulated cool star
+#   spectra with many metal lines around H beta, the direct integration
+#   gave equivalent widths that were 70-95 % too large, this method 7-8 %
+#   (S/N 100) and 26 % (S/N 33). Without metal lines, both are the same.
+HYDROGEN_CLIP_SIGMA = 2.5
+HYDROGEN_FIT_ITERATIONS = 6
+HYDROGEN_CORE_HALF_WIDTH = 1.5
+
+
+def voigt_absorption(wave_length, depth, center, sigma, gamma):
+    """
+        Absorption line with a Voigt profile (``depth`` at the center) on a
+        continuum of 1
+    """
+    return 1. - depth * (
+        voigt_profile(wave_length - center, sigma, gamma)
+        / voigt_profile(0., sigma, gamma)
+    )
+
+
+def hydrogen_equivalent_width(wave_length, normalized_flux, line_wave_length,
+                              half_width):
+    """
+        Equivalent width [Å] of a hydrogen line within +-``half_width``:
+        integral of the spectrum, where the pixels of metal lines in the
+        wings are replaced by a Voigt profile fitted to the hydrogen line
+        (see ``HYDROGEN_CLIP_SIGMA``). Without metal lines, the result is
+        the same as with `integrated_equivalent_width`. The local
+        continuum level is the 80th percentile of the flux between
+        ``half_width`` and ``2 * half_width`` from the line, as in
+        `integrated_equivalent_width`.
+
+        Returns
+        -------
+                            : `float`
+            Equivalent width, NaN if the fit failed
+    """
+    valid = np.isfinite(normalized_flux)
+    distance = np.abs(wave_length - line_wave_length)
+    window = valid & (distance < half_width)
+    outside = valid & (distance >= half_width) & (distance < 2. * half_width)
+    if np.sum(window) < 20 or np.sum(outside) < 5:
+        return np.nan
+    continuum = np.percentile(normalized_flux[outside], 80)
+    if not continuum > 0.:
+        return np.nan
+    x = wave_length[window]
+    y = normalized_flux[window] / continuum
+
+    parameters = [
+        float(np.clip(1. - np.min(y), 0.05, 0.95)), line_wave_length, 0.5, 0.5,
+    ]
+    bounds = (
+        [0., line_wave_length - 1., 0.05, 0.],
+        [1., line_wave_length + 1., half_width, half_width],
+    )
+    #   Noise of the spectrum (from the differences between pixels two
+    #   pixels apart, see `signal_to_noise_ratio`) for the robust fit, which
+    #   reduces the weight of the metal lines from the start
+    noise_estimate = max(1.482602 / np.sqrt(6.) * np.median(
+        np.abs(2. * y[2:-2] - y[:-4] - y[4:])
+    ), 1e-3)
+    use = np.ones(len(x), dtype=bool)
+    try:
+        for _ in range(HYDROGEN_FIT_ITERATIONS):
+            result = optimize.least_squares(
+                lambda p: voigt_absorption(x[use], *p) - y[use],
+                parameters, bounds=bounds, loss="cauchy",
+                f_scale=2. * noise_estimate,
+            )
+            parameters = result.x
+            model = voigt_absorption(x, *parameters)
+            residual = y - model
+            noise = 1.4826 * np.median(
+                np.abs(residual[use] - np.median(residual[use]))
+            )
+            #   The core of the hydrogen line (within the half width of the
+            #   fitted profile, at most ``HYDROGEN_CORE_HALF_WIDTH``) is
+            #   never excluded: it is often narrower and deeper than a single
+            #   Voigt profile (e.g. A stars)
+            core = (((1. - model) > 0.5 * parameters[0])
+                    & (np.abs(x - parameters[1]) < HYDROGEN_CORE_HALF_WIDTH))
+            new_use = core | (residual > -HYDROGEN_CLIP_SIGMA * noise)
+            if np.array_equal(new_use, use) or np.sum(new_use) < 20:
+                break
+            use = new_use
+    except (RuntimeError, ValueError):
+        return np.nan
+
+    #   Integrate the data; the excluded pixels (metal lines) are replaced
+    #   by the fitted profile
+    cleaned = np.where(use, y, voigt_absorption(x, *parameters))
+    depth = 1. - cleaned
+    return float(np.sum(0.5 * (depth[1:] + depth[:-1]) * np.diff(x)))
+
+
 def line_table(wave_length, flux, lines_dict, normalize):
     """
         Measure the marked lines: fitted center, velocity offset, depth,
@@ -3216,11 +3324,22 @@ def line_table(wave_length, flux, lines_dict, normalize):
                 "method": "",
             }
             if identifier == "HI":
-                row["equivalent_width_mA"] = 1000. * integrated_equivalent_width(
+                equivalent_width = hydrogen_equivalent_width(
                     wave_length, normalized_flux, line_wave_length,
                     HYDROGEN_HALF_WIDTH,
                 )
-                row["method"] = f"integrated +-{HYDROGEN_HALF_WIDTH:g} A"
+                if np.isfinite(equivalent_width):
+                    row["method"] = (
+                        f"integrated +-{HYDROGEN_HALF_WIDTH:g} A, metal "
+                        f"lines replaced by a Voigt fit"
+                    )
+                else:
+                    equivalent_width = integrated_equivalent_width(
+                        wave_length, normalized_flux, line_wave_length,
+                        HYDROGEN_HALF_WIDTH,
+                    )
+                    row["method"] = f"integrated +-{HYDROGEN_HALF_WIDTH:g} A"
+                row["equivalent_width_mA"] = 1000. * equivalent_width
             else:
                 fit = fit_line(
                     wave_length, normalized_flux, line_wave_length,

@@ -9,19 +9,19 @@ automated only in the supervisor version are listed in
 
 ## Data quality
 
-- **Hydrogen equivalent widths**: without `balmer_wing_width`, the
-  normalization removes part of the Balmer wings of hot stars, so the
-  equivalent widths in the line table are too small (H beta in Cor Caroli:
-  4.3 Å without, 6.5 Å with a 50 Å mask). In cool stars, the integration
-  window contains metal lines. The supervisor version sets the mask
-  automatically.
-- **Broad lines and the comparison positions**: the ion detection
-  compares the depth at a line with positions 2.5-15 Å away. For fast
-  rotators (Alkaid), the inner comparison positions are still within the
-  line, so single broad lines are hardly significant (Mg II 4481 in Alkaid:
-  0.6 sigma). In Cor Caroli (Ap star), Mg II 4481 reaches 4.6 sigma and is
-  just not marked. Possibly scale the comparison offsets with the typical
-  line width.
+- **Hydrogen equivalent widths of hot stars**: without
+  `balmer_wing_width`, the normalization removes part of the Balmer wings
+  of hot stars, so the equivalent widths in the line table are too small
+  (H beta in Cor Caroli: 4.3 Å without, 6.5 Å with a 50 Å mask). The
+  supervisor version sets the mask automatically. (Metal lines in the
+  wings are replaced by a Voigt fit since 2026-12.)
+- **Ion detection for fast rotators**: Mg II 4481 is not found in Alkaid
+  (0.6 sigma) and just not in Cor Caroli (4.6 sigma). Scaling the
+  comparison positions with the line width (estimated from the
+  autocorrelation of the spectrum) was tested in 2026-12: no improvement
+  for Alkaid (0.7-1.4 sigma) and more false suggestions, so it was not
+  implemented. Probably the strong He I line 4471, 10 Å away, increases the
+  scatter of the comparison positions.
 - **Remove `norm_individual`** (deprecated, specutils): after the next
   lab course term, if nobody needs it.
 

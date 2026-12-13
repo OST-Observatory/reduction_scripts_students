@@ -29,7 +29,8 @@ ions: list[str] = []
 
 #   Add lines that are not in the line file
 #   Format: {"Element descriptor": [[wavelength, alignment parameter]]}
-#           alignment parameter possibilities: "center", "left", "right"
+#           alignment parameter: no longer used (labels are placed
+#           automatically), "center" for example
 manual_lines: dict[str, list[list[float | str]]] = {"Example Element": [[0., "center"]]}
 
 #   Percent the line flux must be lower than the continuum
@@ -296,8 +297,11 @@ def correct_for_radial_velocity(wave_length, flux, radial_velocity, name_obj,
     x_limit = (SODIUM_D_LINES[0] - 20., SODIUM_D_LINES[1] + 20.)
     in_range = ((corrected_wave_length > x_limit[0])
                 & (corrected_wave_length < x_limit[1]))
-    figure, axis = plt.subplots(figsize=(6.5, 4.2))
-    figure.subplots_adjust(left=0.12, right=0.96, top=0.74, bottom=0.13)
+    figure, axis = plt.subplots(figsize=(6.5, 4.6))
+    #   Room for the header and the (vertical) labels above the plot
+    figure.subplots_adjust(
+        left=0.12, right=0.96, top=1. - 1.45 / 4.6, bottom=0.12,
+    )
     if radial_velocity:
         subtitle = f"Corrected for the radial velocity ({radial_velocity:+.2f} km/s)"
     else:
@@ -1511,16 +1515,20 @@ def check_file_name(file_name):
     )
 
 
-#   Line labels above the panels: up to ``LABEL_LEVELS`` heights, starting
-#   at ``LABEL_BASE_HEIGHT`` with a distance of ``LABEL_LEVEL_HEIGHT`` (in
-#   units of the panel height), and minimum gap [points] between labels. The
-#   lines are marked by a short tick at the top of the panel (from
-#   ``LABEL_TICK_START`` to the upper edge), so that the spectrum stays
-#   visible.
-LABEL_LEVELS = 3
-LABEL_BASE_HEIGHT = 1.02
-LABEL_LEVEL_HEIGHT = 0.14
-LABEL_GAP = 3.
+#   Line labels above the panels: the text is rotated by 90 degrees, so
+#   that all labels have the same width (the height of a line of text).
+#   Labels are moved sideways as little as possible, so that they keep a gap
+#   of ``LABEL_GAP`` points. The connector from the line to the label is
+#   vertical (``LABEL_STEM`` points), slanted (``LABEL_SLANT`` points high)
+#   and vertical again (``LABEL_FOOT`` points). In the panel, the line is
+#   marked by a short tick (from ``LABEL_TICK_START`` to the upper edge, in
+#   units of the panel height), so that the spectrum stays visible. Blends
+#   get one line per ion (``Fe I/`` and ``Cr I``), so that all labels fit
+#   into the space between the panels.
+LABEL_GAP = 1.5
+LABEL_STEM = 3.
+LABEL_SLANT = 9.
+LABEL_FOOT = 2.
 LABEL_TICK_START = 0.86
 LABEL_FONT_SIZE = 7.5
 
@@ -1633,18 +1641,91 @@ def shade_telluric_bands(axis, x_limits):
             )
 
 
+def spread_labels(targets, widths, lower, upper):
+    """
+        Positions of labels on a line (e.g. the x-axis), as close as possible
+        to the target positions (least squares) without overlapping and
+        within the limits. The order of the labels is kept.
+
+        Packed labels have fixed distances to each other, so the problem is
+        an isotonic regression of ``targets - distance to the first label``,
+        solved with the pool adjacent violators algorithm: neighbouring
+        labels that would overlap are merged into a group, which is centered
+        on the mean target position of its members.
+
+        Parameters
+        ----------
+        targets                 : `numpy.ndarray`
+            Target positions (centers), sorted in ascending order
+
+        widths                  : `numpy.ndarray`
+            Widths of the labels including the gap
+
+        lower                   : `float`
+            Lower limit for the left edge of the first label
+
+        upper                   : `float`
+            Upper limit for the right edge of the last label
+
+        Returns
+        -------
+                                : `numpy.ndarray`
+            Positions (centers) of the labels
+    """
+    targets = np.asarray(targets, dtype=float)
+    widths = np.asarray(widths, dtype=float)
+    if len(targets) == 0:
+        return targets
+
+    #   If the labels do not fit, they are made narrower (overlap)
+    total_width = np.sum(widths)
+    if total_width > upper - lower:
+        widths = widths * (upper - lower) / total_width
+
+    #   Distance of the label centers to the first center, if packed
+    offsets = np.concatenate(
+        [[0.], np.cumsum(0.5 * (widths[:-1] + widths[1:]))]
+    )
+
+    #   Pool adjacent violators: groups of [mean, number of labels]
+    groups = []
+    for value in targets - offsets:
+        groups.append([value, 1])
+        while len(groups) > 1 and groups[-2][0] > groups[-1][0]:
+            mean, count = groups.pop()
+            groups[-1] = [
+                (groups[-1][0] * groups[-1][1] + mean * count)
+                / (groups[-1][1] + count),
+                groups[-1][1] + count,
+            ]
+    positions = np.repeat(
+        [group[0] for group in groups], [group[1] for group in groups]
+    )
+
+    #   Limits: for the first and the last label (the others follow)
+    positions = np.clip(
+        positions,
+        lower + 0.5 * widths[0],
+        upper - 0.5 * widths[-1] - offsets[-1],
+    )
+    return positions + offsets
+
+
 def add_line_labels(lines_dict, x_plotting_limits, current_subplot):
     """
         Add idents to the plot: a short tick at the top of the panel and a
-        label above the panel. Labels that would overlap are placed at
-        different heights (up to ``LABEL_LEVELS``). Hydrogen lines are
-        orange.
+        label (rotated by 90 degrees, one line per ion of a blend) above
+        the panel. Labels that would
+        overlap are moved sideways (see `spread_labels`) and connected to
+        the line by a vertical, a slanted and again a vertical line.
+        Hydrogen lines are orange.
 
         Parameters
         ----------
         lines_dict                   : `dictionary`
             Line information: key=line identifier, value[0]=wavelength,
                                                    value[1]=alignment parameter
+                                                   (no longer used)
 
         x_plotting_limits            : `tuple`
             Limits for the plot in X direction
@@ -1653,7 +1734,7 @@ def add_line_labels(lines_dict, x_plotting_limits, current_subplot):
             Plot to which the idents should be added.
     """
     labels = sorted(
-        (float(location[0]), identifier, location[1])
+        (float(location[0]), identifier)
         for identifier, locations in lines_dict.items()
         for location in locations
         if x_plotting_limits[0] < float(location[0]) < x_plotting_limits[1]
@@ -1663,49 +1744,63 @@ def add_line_labels(lines_dict, x_plotting_limits, current_subplot):
 
     figure = current_subplot.figure
     renderer = figure.canvas.get_renderer()
-    gap = LABEL_GAP * figure.dpi / 72.
+    points = figure.dpi / 72.
     x_axis_transform = current_subplot.get_xaxis_transform()
+    to_data = current_subplot.transData.inverted()
+    axis_box = current_subplot.get_window_extent(renderer)
 
-    #   Horizontal extents (display coordinates) of the labels per level
-    occupied = [[] for _ in range(LABEL_LEVELS)]
-    for line_wave_length, identifier, alignment in labels:
-        text = current_subplot.annotate(
-            spectroscopic_label(identifier, line_wave_length),
-            xy=(line_wave_length, LABEL_BASE_HEIGHT),
+    #   Heights above the panel (units of the panel height)
+    stem = 1. + LABEL_STEM * points / axis_box.height
+    slant = stem + LABEL_SLANT * points / axis_box.height
+    foot = slant + LABEL_FOOT * points / axis_box.height
+
+    texts = [
+        current_subplot.annotate(
+            spectroscopic_label(identifier, line_wave_length).replace(
+                "/", "/\n"
+            ),
+            xy=(line_wave_length, foot),
             xycoords=x_axis_transform,
-            ha=alignment,
+            rotation=90,
+            ha="center",
             va="bottom",
+            multialignment="left",
+            linespacing=1.1,
             fontsize=LABEL_FONT_SIZE,
             annotation_clip=False,
-            #   Above the connectors of the raised labels
-            bbox=LABEL_BACKGROUND,
-            zorder=7,
         )
-        extent = text.get_window_extent(renderer)
-        left, right = extent.x0 - gap, extent.x1 + gap
+        for line_wave_length, identifier in labels
+    ]
 
-        def overlap(level):
-            return sum(
-                max(0., min(right, other_right) - max(left, other_left))
-                for other_left, other_right in occupied[level]
-            )
+    #   Positions of the labels (display coordinates)
+    line_positions = current_subplot.transData.transform(
+        [(line_wave_length, 0.) for line_wave_length, _ in labels]
+    )[:, 0]
+    widths = np.array(
+        [text.get_window_extent(renderer).width for text in texts]
+    ) + LABEL_GAP * points
+    label_positions = spread_labels(
+        line_positions, widths, axis_box.x0, axis_box.x1,
+    )
 
-        level = min(range(LABEL_LEVELS), key=lambda lv: (overlap(lv) > 0., overlap(lv), lv))
-        occupied[level].append((left, right))
+    for (line_wave_length, identifier), text, label_position in zip(
+            labels, texts, label_positions):
+        label_wave_length = to_data.transform((label_position, 0.))[0]
         #   ``xyann`` is the position of the text (``xy`` only the anchor)
-        height = LABEL_BASE_HEIGHT + level * LABEL_LEVEL_HEIGHT
-        text.xy = (line_wave_length, height)
+        text.xy = (label_wave_length, foot)
         text.xyann = text.xy
 
-        #   Tick at the top of the panel, connected to raised labels
+        #   Tick at the top of the panel and connector to the label
         hydrogen = identifier == "HI"
         current_subplot.plot(
-            [line_wave_length, line_wave_length],
-            [LABEL_TICK_START, height if level else 1.],
+            [line_wave_length, line_wave_length, label_wave_length,
+             label_wave_length],
+            [LABEL_TICK_START, stem, slant, foot],
             transform=x_axis_transform,
             color=COLOR_HYDROGEN if hydrogen else COLOR_TEXT_SECONDARY,
             linewidth=1.2 if hydrogen else 0.8,
             solid_capstyle="butt",
+            solid_joinstyle="round",
             clip_on=False,
             zorder=6,
         )
@@ -2861,8 +2956,8 @@ def generate_lines_from_file(wave_length_array, flux, ion_list,
             + f"{Bcolors.ENDC}"
         )
 
-    #   Labels are centered on the lines (overlapping labels are placed at
-    #   different heights in the plot, see `add_line_labels`)
+    #   Labels are centered on the lines (overlapping labels are moved
+    #   sideways in the plot, see `add_line_labels`)
     selected.sort(key=lambda label: label["wave"])
     line_dict = {}
     for label in selected:

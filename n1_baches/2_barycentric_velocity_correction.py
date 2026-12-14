@@ -1,132 +1,308 @@
-#!/bin/python3
+#! /usr/bin/python3
 
-# BARYCENTRIC VELOCITY CORRECTION CALCULATOR v1.0
+"""
+    Barycentric velocity correction for an observation: the velocity of the
+    observer (rotation of the Earth and its motion around the barycenter of
+    the solar system) in the direction of the object.
+"""
 
-##################################################################################
-############################ Script Parameters ###################################
-##################################################################################
-####################   REPLACE EVERY "?" WITH ITS RESPECTIVE VALUE    ###################
+############################################################################
+#             Configuration: modify the file in this section               #
+############################################################################
 
+###
+#   Object coordinates (ICRS, e.g. from SIMBAD)
+#
+#   Right ascension: hours, minutes, seconds, e.g. "05h 55m 10.3s"
+right_ascension: str = "?h ?m ?s"
 
-##### Target coordinates #####
-# enter the object's ICRS coordinates
-
-right_ascension                     = '?h ?m ?s'         #as hour angle: hour | minute | second
-declination                         = '+?deg ?m ?s'      #in deg | arcmin |arcsec
-
-
-##### Observation time #####
-
-observation_date                    = '????-??-?? ??:??:??' #enter the observation date formatted as 'YYYY-MM-DD HH:MM:SS'. Be careful, to enter the correct day if observations were made past midnight!
-time_zone                           = '?'                    #type +1 for the central european time zone or +2 when time was switched to daylight saving.=
-
+#   Declination: degrees, arc minutes, arc seconds, e.g. "+07d 24m 25s"
+declination: str = "+?d ?m ?s"
 
 
-##### Observatory #####
+###
+#   Time of the observation (middle of the observation, an accuracy of a
+#   few minutes is sufficient)
+#
+#   Format: "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD HH:MM"
+#   Be careful to enter the correct day if the observation was made after
+#   midnight!
+observation_date: str = "????-??-?? ??:??:??"
 
-observatory_latitude                = '?'                    #values in degrees, north is positive
-observatory_longitude               = '?'                    #values in degrees, east is positive
-observatory_height_above_MSL        = '?'                    #enter in meter
-##################################################################################
+#   Time zone of ``observation_date``:
+#       "Europe/Berlin": local time in Potsdam (daylight saving time is
+#                        taken into account automatically)
+#       "UTC":           e.g. the time from the FITS header (DATE-OBS)
+#       or the offset from UTC in hours, e.g. 1 (CET) or 2 (CEST)
+time_zone: str | float = "Europe/Berlin"
 
 
+###
+#   Observatory (default: OST in Potsdam-Golm)
+#
+#   Latitude [degrees], north is positive
+observatory_latitude: float = 52.409184
+
+#   Longitude [degrees], east is positive
+observatory_longitude: float = 12.973185
+
+#   Height above mean sea level [m]
+observatory_height: float = 39.
 
 
-############################ Do not change anything below this line ###################################
-##################################################################################
+############################################################################
+#                               Libraries                                  #
+############################################################################
 
-####################   IMPORT OF PACKAGES    ####################
-import sys
-from astropy.coordinates import SkyCoord, EarthLocation, AltAz
-from astropy.time import Time
+import warnings
+from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 import astropy.units as u
+from astropy.coordinates import AltAz, EarthLocation, SkyCoord, get_sun
+from astropy.time import Time
+
+############################################################################
+#                           Auxiliary functions                            #
+############################################################################
+
+class Bcolors:
+    """Color codes for the terminal output"""
+    HEADER = "\033[95m"
+    OKBLUE = "\033[94m"
+    OKGREEN = "\033[92m"
+    WARNING = "\033[93m"
+    FAIL = "\033[91m"
+    ENDC = "\033[0m"
+    BOLD = "\033[1m"
+    UNDERLINE = "\033[4m"
 
 
-####################   DEFINE COLOR FORMATTING    ####################
-class bcolors:                                              #definition of some useful colorcodes for a color-formatted output in the terminal
-    HEADER          = '\033[95m'
-    OKBLUE          = '\033[94m'
-    OKGREEN         = '\033[92m'
-    WARNING         = '\033[93m'
-    FAIL            = '\033[91m'
-    GRAY            = '\033[90m'
-    ENDC            = '\033[0m'
-    BOLD            = '\033[1m'
-    UNDERLINE       = '\033[4m'
+def fail(message):
+    """Stop the script with an error message"""
+    raise SystemExit(f"{Bcolors.FAIL}[ERROR] {message}{Bcolors.ENDC}")
 
 
-####################   CONSTRUCTION OF ASTROPY SKYCOORD INSTANCE    ####################
-try:
-    int(time_zone)
-except:
+def warn(message):
+    """Print a warning"""
+    print(f"{Bcolors.WARNING}[WARNING] {message}{Bcolors.ENDC}")
+
+
+def check_parameters_entered():
+    """Stop if parameters still contain the placeholder ``?``"""
+    missing = [
+        name for name, value in [
+            ("right_ascension", right_ascension),
+            ("declination", declination),
+            ("observation_date", observation_date),
+            ("time_zone", time_zone),
+            ("observatory_latitude", observatory_latitude),
+            ("observatory_longitude", observatory_longitude),
+            ("observatory_height", observatory_height),
+        ]
+        if "?" in str(value)
+    ]
+    if missing:
+        fail(
+            "Replace the question marks in the configuration section: "
+            + ", ".join(missing)
+        )
+
+
+def observation_time_utc(date, zone):
+    """
+        Time of the observation in UTC
+
+        Parameters
+        ----------
+        date                : `string`
+            Date and time, ``YYYY-MM-DD HH:MM:SS`` or ``YYYY-MM-DD HH:MM``
+
+        zone                : `string` or `float`
+            Time zone: name (e.g. ``Europe/Berlin``, ``UTC``) or offset from
+            UTC in hours
+
+        Returns
+        -------
+        time                : `astropy.time.Time`
+            Time of the observation (UTC)
+
+        zone_name           : `string`
+            Name of the time zone for the output, e.g. ``CET``
+    """
+    try:
+        local_time = datetime.fromisoformat(date.strip())
+    except ValueError:
+        fail(
+            f"The observation date '{date}' could not be read. Use the "
+            f"format 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD HH:MM'."
+        )
+    if local_time.tzinfo is not None:
+        fail(
+            f"Enter the observation date '{date}' without a time zone and "
+            f"set the parameter time_zone instead."
+        )
+
+    #   Offset from UTC in hours (also as string, e.g. "+1")
+    try:
+        offset = float(zone)
+    except (TypeError, ValueError):
+        offset = None
+    if offset is not None:
+        tz_info = timezone(timedelta(hours=offset))
+    else:
+        try:
+            tz_info = ZoneInfo(str(zone).strip())
+        except (ZoneInfoNotFoundError, ValueError):
+            fail(
+                f"Unknown time zone '{zone}'. Use e.g. 'Europe/Berlin', "
+                f"'UTC' or the offset from UTC in hours (1 for CET, 2 for "
+                f"CEST)."
+            )
+    local_time = local_time.replace(tzinfo=tz_info)
+
+    zone_name = {0.: "UTC", 1.: "CET", 2.: "CEST"}.get(offset, local_time.tzname())
+    utc_time = local_time.astimezone(UTC).replace(tzinfo=None)
+    return Time(utc_time, scale="utc"), zone_name
+
+
+def observatory_location(latitude, longitude, height):
+    """Location of the observatory as `astropy.coordinates.EarthLocation`"""
+    try:
+        return EarthLocation(
+            lat=float(latitude) * u.deg,
+            lon=float(longitude) * u.deg,
+            height=float(height) * u.m,
+        )
+    except (TypeError, ValueError, u.UnitsError) as error:
+        fail(
+            f"The location of the observatory could not be read ({error}). "
+            f"Enter the latitude and longitude in degrees and the height in "
+            f"meters."
+        )
+
+
+def object_coordinates(ra, dec, time, location):
+    """Coordinates of the object as `astropy.coordinates.SkyCoord`"""
+    try:
+        return SkyCoord(
+            ra=ra,
+            dec=dec,
+            unit=(u.hourangle, u.deg),
+            frame="icrs",
+            obstime=time,
+            location=location,
+        )
+    except (TypeError, ValueError, u.UnitsError) as error:
+        fail(
+            f"The coordinates could not be read ({error}). You entered:\n"
+            f"    right ascension: {ra}\n"
+            f"    declination:     {dec}\n"
+            f"Use a format like '05h 55m 10.3s' for the right ascension and "
+            f"'+07d 24m 25s' for the declination."
+        )
+
+
+def coordinates_text(coordinates):
+    """Coordinates as text, e.g. ``05h55m10.3s +07d24m25.0s``"""
+    #   astropy (via ``numpy.vectorize``) gives a harmless RuntimeWarning
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return coordinates.to_string("hmsdms", precision=1)
+
+
+def altitudes(coordinates, time, location):
+    """
+        Altitudes of the object and the Sun at the time of the observation
+
+        Returns
+        -------
+        altitude            : `astropy.coordinates.Latitude`
+            Altitude of the object
+
+        sun_altitude        : `astropy.coordinates.Latitude`
+            Altitude of the Sun
+    """
+    frame = AltAz(obstime=time, location=location)
+    return (
+        coordinates.transform_to(frame).alt,
+        get_sun(time).transform_to(frame).alt,
+    )
+
+
+def check_visibility(altitude, sun_altitude):
+    """
+        Warn if the object was below the horizon or the Sun above -12 degrees
+        (typical errors: wrong day after midnight, wrong time zone, 12-hour
+        time)
+    """
+    if altitude < 0. * u.deg:
+        warn(
+            f"The object was {-altitude.deg:.1f} deg below the horizon at "
+            f"this time. Check the coordinates, the date (observation after "
+            f"midnight?) and the time zone."
+        )
+    if sun_altitude > -12. * u.deg:
+        warn(
+            f"The Sun was {sun_altitude.deg:+.1f} deg above the horizon at "
+            f"this time (night: below -12 deg). Check the date, the time "
+            f"(24-hour format) and the time zone."
+        )
+
+
+############################################################################
+#                               Main program                               #
+############################################################################
+
+if __name__ == "__main__":
+    check_parameters_entered()
+
+    obs_time, zone_name = observation_time_utc(observation_date, time_zone)
+    obs_site = observatory_location(
+        observatory_latitude, observatory_longitude, observatory_height,
+    )
+    obs_coordinates = object_coordinates(
+        right_ascension, declination, obs_time, obs_site,
+    )
+
+    print(f"\n{Bcolors.BOLD}Parameters{Bcolors.ENDC}")
     print(
-        bcolors.FAIL + '[FATAL ERROR]' + bcolors.ENDC + '   The time zone you have entered looks odd and can not be interpreted with this program. Make sure you entered an integer value e.g. +1 for CET or +2 for CEST.'
+        f"   Time of the observation: {Bcolors.OKBLUE}"
+        f"{observation_date.strip()} {zone_name}{Bcolors.ENDC} "
+        f"= {obs_time.iso[:19]} UTC (JD {obs_time.jd:.4f})"
     )
-
-try:
-    obs_time        = Time(observation_date, format='iso', scale='utc') - int(time_zone)*u.hour
-except:
     print(
-        bcolors.FAIL + '[FATAL ERROR]' + bcolors.ENDC + '   The observation time could not be identified. You entered: ' + observation_date \
-        + '\nPlease check the date and time you entered. Make sure to use a format like "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD HH:MM"'
+        f"   Coordinates (ICRS):      {Bcolors.OKBLUE}"
+        f"{coordinates_text(obs_coordinates)}{Bcolors.ENDC}"
     )
-    sys.exit()
-
-try:    #construct an EarthLocation instance with the parameters given
-    obs_site = EarthLocation(
-        lat         = observatory_latitude,
-        lon         = observatory_longitude,
-        height      = observatory_height_above_MSL
-    )
-except:
     print(
-        bcolors.FAIL + '[FATAL ERROR]' + bcolors.ENDC + '   Could not parse a location on earth from the values you entered.' \
-        + '\nPlease check the lat., lon. and height values you entered. Make sure you use degrees and meters as units.'
+        f"   Constellation:           {Bcolors.OKBLUE}"
+        f"{obs_coordinates.get_constellation()}{Bcolors.ENDC}"
     )
-    sys.exit()
 
-try:    #construct a SkyCoord instance with the parameters given
-    obs_coord = SkyCoord(
-        ra          = right_ascension,
-        dec         = declination,
-        unit        = (u.hourangle, u.deg),
-        frame       = 'icrs',
-        obstime     = obs_time,
-        location    = obs_site
-    )
-except:
+    altitude, sun_altitude = altitudes(obs_coordinates, obs_time, obs_site)
     print(
-        bcolors.FAIL + '[FATAL ERROR]' + bcolors.ENDC + '   Could not create the SkyCoordinate to compute the barycentric velocity correction.' \
-        + '\nPlease check the right ascension and declination values you entered. You entered:\n\tright ascension:   ' + right_ascension \
-        + '\n\tdeclination:   ' + declination + '\nMake sure the right ascension is formatted like "??h ??m ??s" and for the declination "??deg ??m ??s".'
+        f"   Altitude of the object:  {Bcolors.OKBLUE}{altitude.deg:.1f} deg"
+        f"{Bcolors.ENDC}"
     )
-    sys.exit()
+    print(
+        f"   Altitude of the Sun:     {Bcolors.OKBLUE}"
+        f"{sun_altitude.deg:.1f} deg{Bcolors.ENDC}\n"
+    )
+    check_visibility(altitude, sun_altitude)
 
-####################   PRINT THE OUTPUT    ####################
+    bvc = obs_coordinates.radial_velocity_correction(
+        kind="barycentric"
+    ).to(u.km / u.s).value
 
-if time_zone == 0:
-    zone            = ' UTC'
-elif time_zone == 1:
-    zone            = ' CET'
-elif time_zone == 2:
-    zone            = ' CEST'
-else:
-    zone            = ' UTC ' + str(time_zone)
-
-print('\n' + bcolors.OKGREEN + '[SUCCESS] ' + bcolors.ENDC + 'The barycentric velocity correction could be calculated using the following parameters:')
-
-print('Date and Time of observation: ' + bcolors.OKBLUE + observation_date + zone + bcolors.ENDC)
-
-print('\nThe ICRS coordinates of the observed object are: \n\t right ascension:   ' + bcolors.OKBLUE \
-    + str(obs_coord.ra.to(u.hourangle)) + bcolors.ENDC + '\n\t declination:   ' \
-    + bcolors.OKBLUE + str(obs_coord.dec)+ bcolors.ENDC)
-
-print('\nThe object therefore is located in the constellation ' + bcolors.OKBLUE + str(obs_coord.get_constellation()) + bcolors.ENDC)
-
-print('During its observation the object stood ' + bcolors.OKBLUE + str('{0:.2f}'.format(obs_coord.transform_to(AltAz()).alt.value)) + \
-     ' deg ' + bcolors.ENDC + 'above the horizon')
-
-bvc = obs_coord.radial_velocity_correction(kind='barycentric')
-print('\n======================================================')
-print('This leads to a barycentric velocity correction of: ' + '\n\t ' + r'v_{bvc} = ' + bcolors.OKGREEN + str(bvc.to(u.km / u.s)) + bcolors.ENDC)
-print('======================================================\n\n')
+    print("=" * 60)
+    print(
+        f"Barycentric velocity correction: v_bvc = {Bcolors.OKGREEN}"
+        f"{bvc:+.2f} km/s{Bcolors.ENDC}"
+    )
+    print("=" * 60)
+    print(
+        "Radial velocity relative to the barycenter of the solar system\n"
+        "(v_measured: velocity measured in the spectrum):\n"
+        "   v_rad = v_measured + v_bvc\n"
+    )

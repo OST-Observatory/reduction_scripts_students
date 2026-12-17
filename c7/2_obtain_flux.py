@@ -42,6 +42,15 @@ transit_time: str = "?"
 #
 period: float | str = '?'
 
+###
+#   Total duration of the transit / eclipse in hours (first to last contact,
+#   T14; e.g. from the NASA Exoplanet Archive). Optional, '?' if unknown.
+#   Narrows the window around the minimum that the outlier flags and the
+#   residual diagnostics leave out (default: ±5 % of the period, which can
+#   cover the whole night for short periods).
+#
+transit_duration: float | str = '?'
+
 
 ############################################################################
 #                Additional options: only edit if necessary                #
@@ -398,6 +407,7 @@ if __name__ == '__main__':
         dec_unit=u.deg,
         transit_times=[transit_time],
         periods=[period],
+        transit_durations=[transit_duration],
     )
 
     _color_idx = None

@@ -70,11 +70,13 @@ fwhm_estimate_min: float = 2.0
 fwhm_estimate_max: float = 15.0
 
 #   Detection threshold = this × MAD-RMS of the sky-subtracted frame.
-#   Single-epoch C7 frames need ~10 (package default 5 is for stacked N2).
-#   Lower this if faint stars vanish; raise it if the finder still tags noise.
-multiplier_background_rms: float = 10.0
+#   5 (package default) keeps the fainter stars: more calibration stars per
+#   frame (HAT-P-20: 33 instead of 11 at 10) and a steadier zero point; noise
+#   detections drop out, since a star must be found on (nearly) every frame.
+#   Raise it if the finder still tags noise.
+multiplier_background_rms: float = 5.0
 #   Same for residual re-find in ePSF photometry (only used if method is PSF).
-multiplier_background_rms_epsf: float = 10.0
+multiplier_background_rms_epsf: float = 5.0
 
 #   Worker processes for multi-image extraction. ``None`` = half the CPUs.
 n_cores_multiprocessing: int | None = 8

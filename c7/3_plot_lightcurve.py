@@ -3,7 +3,7 @@
 
 """Plot light curves from the pipeline table ``output/tables/light_curves.ecsv``.
 
-To overlay several nights, use ``5_compare_nights.py``.
+To overlay several nights, use ``4_compare_nights.py``.
 """
 
 ############################################################################
